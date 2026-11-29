@@ -37,9 +37,12 @@ pub const wheel_lines = 3;
 /// for a lone Esc key press and the held bytes are released.
 pub const flush_ms = 50;
 
-/// Turns on button-event mouse reporting with SGR encoding on the outer
-/// terminal. The final restore sequence turns it off again.
-pub const mouse_on_sequence = "\x1b[?1002h\x1b[?1006h";
+/// The least mouse tracking that delivers the wheel: button press and
+/// release (1000, no motion) in SGR encoding (1006). The client turns it
+/// on at attach; the final restore sequence turns it off again. When the
+/// application asks for a mode of its own, the client mirrors that mode
+/// instead (see `Mirror.syncMouse`).
+pub const mouse_on_sequence = "\x1b[?1000h\x1b[?1006h";
 
 /// Default size of the mirror's history, in rows. BOO_ATTACH_SCROLLBACK
 /// _LINES overrides it. libghostty bounds scrollback in bytes, so the row
@@ -227,6 +230,9 @@ pub const Mirror = struct {
     /// the outer terminal could not see them (see `answering`), waiting
     /// to be sent to the session.
     replies: std.ArrayList(u8) = .empty,
+    /// The tracking mode (1000, 1002 or 1003) currently set on the outer
+    /// terminal.
+    outer_mouse: u16 = 1000,
 
     pub const Stream = vt.TerminalStream;
 
@@ -335,8 +341,28 @@ pub const Mirror = struct {
             defer self.replies.clearRetainingCapacity();
             try handler.sendInput(self.replies.items);
         }
+        if (!self.seeding) try self.syncMouse(handler);
         if (self.seeding or self.scrolled()) return;
         try self.paintFiltered(bytes, handler);
+    }
+
+    /// Keep the outer terminal's tracking at the least that serves: 1000
+    /// (wheel and clicks, no motion) unless the application asked for
+    /// button-motion (1002) or any-motion (1003), which are then mirrored
+    /// exactly, so no motion floods the terminal's input unless the
+    /// application wants it. Sent directly, not through the output
+    /// filter, which strips the application's own toggles.
+    fn syncMouse(self: *Mirror, handler: anytype) !void {
+        const want: u16 = switch (self.term.flags.mouse_event) {
+            .none, .x10, .normal => 1000,
+            .button => 1002,
+            .any => 1003,
+        };
+        if (want == self.outer_mouse) return;
+        self.outer_mouse = want;
+        var buf: [48]u8 = undefined;
+        const seq = try std.fmt.bufPrint(&buf, "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?{d}h", .{want});
+        try handler.paint(seq);
     }
 
     /// A `.screen` message: which screen the application is on. It also
@@ -346,6 +372,7 @@ pub const Mirror = struct {
         self.app_alt = std.mem.eql(u8, payload, "alt");
         if (self.seeding) {
             self.seeding = false;
+            try self.syncMouse(handler);
             return self.paintLive(handler);
         }
         // The repaint that preceded this message went to the mirror
@@ -777,8 +804,8 @@ test "an application with mouse reporting gets the wheel, and history stays put"
     // toggles reach the mirror but never the outer terminal.
     rec.clear();
     try m.output("\x1b[?1002h\x1b[?1006h", &rec);
-    try testing.expectEqual(@as(usize, 0), rec.painted.items.len);
     try testing.expect(m.term.flags.mouse_event != .none);
+    rec.clear();
 
     try pump.type_(wheel_up);
     try testing.expect(!m.scrolled());
@@ -864,6 +891,37 @@ test "queries are answered by the mirror only while the terminal cannot see them
     try m.output("\x1b[c", &rec);
     try testing.expectEqual(@as(usize, 0), rec.painted.items.len);
     try testing.expect(std.mem.startsWith(u8, rec.sent.items, "\x1b[?"));
+}
+
+test "tracking mode on the outer terminal: 1000 by default, the application's own when it asks" {
+    var rec: Recorder = .{ .alloc = testing.allocator };
+    defer rec.deinit();
+    const m = try seeded(testing.allocator, &rec, 20);
+    defer m.destroy();
+
+    // The client starts with 1000 (mouse_on_sequence) and an application
+    // that asked for nothing leaves it alone.
+    try testing.expectEqual(@as(u16, 1000), m.outer_mouse);
+    rec.clear();
+    try m.output("plain output\r\n", &rec);
+    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "\x1b[?100") == null);
+
+    // The application asks for button-motion: the outer terminal follows.
+    rec.clear();
+    try m.output("\x1b[?1002h", &rec);
+    try testing.expect(std.mem.endsWith(u8, rec.painted.items, "\x1b[?1002h"));
+    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "\x1b[?1003h") == null);
+
+    // Any-motion.
+    rec.clear();
+    try m.output("\x1b[?1003h", &rec);
+    try testing.expect(std.mem.endsWith(u8, rec.painted.items, "\x1b[?1003h"));
+
+    // The application stops: back to 1000, never off (the wheel).
+    rec.clear();
+    try m.output("\x1b[?1003l", &rec);
+    try testing.expect(std.mem.endsWith(u8, rec.painted.items, "\x1b[?1000h"));
+    try testing.expectEqual(@as(u16, 1000), m.outer_mouse);
 }
 
 test "the live repaint keeps mouse reporting owned by the client" {

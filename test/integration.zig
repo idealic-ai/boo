@@ -3114,7 +3114,10 @@ test "plain attach: wheel-up pages the session's history, wheel-down and Esc ret
 
     // The client asked the terminal for mouse reporting (the wheel needs
     // it), in SGR encoding.
-    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1002h\x1b[?1006h") != null);
+    // The least tracking that delivers the wheel: 1000, no motion modes.
+    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1000h\x1b[?1006h") != null);
+    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1002h") == null);
+    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1003h") == null);
 
     // Wheel-up past the top: the oldest line the session still has is on
     // screen, the live bottom is not, and the hint says how to return.
@@ -3209,7 +3212,9 @@ test "plain attach: an application that asked for mouse reporting gets the wheel
 
     // The application's own mouse toggles never reached the terminal: it
     // would stop reporting when the application stops asking.
-    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1000h") == null);
+    // (1000 is the client's own, set once at attach; the application's
+    // toggle is stripped, and nothing turns reporting off.)
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, client.output.items, "\x1b[?1000h"));
     try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1000l") == null);
 
     try client.send("\x01d");
@@ -3251,7 +3256,7 @@ test "plain attach: BOO_ATTACH_SCROLLBACK=0 keeps the old passthrough" {
     defer client.deinit();
     try client.send("hello\r");
     try client.waitFor("hello");
-    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1002h") == null);
+    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1000h") == null);
 
     // The wheel is just bytes for the application again.
     try client.send("\x1b[<64;7;3M\r");
@@ -3260,4 +3265,42 @@ test "plain attach: BOO_ATTACH_SCROLLBACK=0 keeps the old passthrough" {
     try client.send("\x01d");
     try client.waitFor("detached from legacy");
     _ = try client.waitExit();
+}
+
+test "plain attach: tracking mode mirrors the application's, and an unasked click reaches nothing" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    // No mouse mode in the application: 1000 only, and a click is not
+    // forwarded (cat -v would show ^[[<0;3;4M).
+    try h.startDetached("nomouse", &.{ "sh", "-c", "echo NM-READY; exec cat -v" });
+    var a = try PtyClient.spawn(&h, &.{ "attach", "nomouse" }, 24, 80);
+    defer a.deinit();
+    try a.waitFor("NM-READY");
+    try a.send("\x1b[<0;3;4M\x1b[<0;3;4m\x1b[<0;3;4M\x1b[<32;4;4M\x1b[<0;4;4m");
+    try a.send("AFTER\r");
+    try waitVisible(alloc, &a, 24, 80, &.{"AFTER"}, &.{"^[[<"});
+    try std.testing.expect(std.mem.indexOf(u8, a.output.items, "\x1b[?1000h") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a.output.items, "\x1b[?1002h") == null);
+    try std.testing.expect(std.mem.indexOf(u8, a.output.items, "\x1b[?1003h") == null);
+    try a.send("\x01d");
+    try a.waitFor("detached from nomouse");
+    _ = try a.waitExit();
+
+    // The application asks for button-motion, then any-motion: the client
+    // follows each; the application's own toggles never reach the terminal.
+    try h.startDetached("motion", &.{
+        "sh", "-c", "printf '\\033[?1002h\\033[?1006hM-READY\\n'; sleep 1; printf '\\033[?1003hM-ANY\\n'; exec cat -v",
+    });
+    var b = try PtyClient.spawn(&h, &.{ "attach", "motion" }, 24, 80);
+    defer b.deinit();
+    try b.waitFor("M-ANY");
+    const out = b.output.items;
+    const first = std.mem.lastIndexOf(u8, out, "\x1b[?1002h") orelse return error.MissingMode1002;
+    const second = std.mem.lastIndexOf(u8, out, "\x1b[?1003h") orelse return error.MissingMode1003;
+    try std.testing.expect(first < second);
+    try b.send("\x01d");
+    try b.waitFor("detached from motion");
+    _ = try b.waitExit();
 }
