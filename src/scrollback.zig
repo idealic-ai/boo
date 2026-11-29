@@ -41,6 +41,20 @@ pub const flush_ms = 50;
 /// terminal. The final restore sequence turns it off again.
 pub const mouse_on_sequence = "\x1b[?1002h\x1b[?1006h";
 
+/// Default size of the mirror's history, in rows. BOO_ATTACH_SCROLLBACK
+/// _LINES overrides it. libghostty bounds scrollback in bytes, so the row
+/// count is approximate: it is converted at 16 bytes per cell, which
+/// leaves room for the styles and graphemes of ordinary output.
+pub const default_lines = 3000;
+
+fn historyBytes(cols: u16) usize {
+    var lines: usize = default_lines;
+    if (std.posix.getenv("BOO_ATTACH_SCROLLBACK_LINES")) |v| {
+        lines = std.fmt.parseInt(usize, v, 10) catch default_lines;
+    }
+    return lines * @as(usize, @max(cols, 1)) * 16;
+}
+
 /// Whether a plain attach should do any of this. On unless
 /// BOO_ATTACH_SCROLLBACK is set to 0.
 pub fn enabled() bool {
@@ -229,7 +243,7 @@ pub const Mirror = struct {
         self.term = try vt.Terminal.init(alloc, .{
             .cols = @max(cols, 1),
             .rows = @max(rows, 1),
-            .max_scrollback = 512 * 1024,
+            .max_scrollback = historyBytes(cols),
         });
         errdefer self.term.deinit(alloc);
 

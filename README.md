@@ -180,7 +180,8 @@ This is a young project, not a drop-in GNU screen replacement:
 - A plain attach turns on mouse reporting in your terminal so the wheel
   can scroll history, which means selecting text with the mouse needs
   the terminal's bypass modifier (usually Shift). `BOO_ATTACH_SCROLLBACK=0`
-  restores the old behavior.
+  restores the old behavior, and `BOO_ATTACH_SCROLLBACK_LINES=n` sets how many
+  rows of history the client keeps (default 3000).
 - One window per session: no splits or tabs inside a session. Run one
   session per task and juggle them with `boo ui`.
 - The `C-a` prefix is not yet configurable, and pasted bytes containing

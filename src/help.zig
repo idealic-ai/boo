@@ -104,6 +104,17 @@ pub const commands = [_]Entry{
         \\
         \\A unique prefix of the name is accepted.
         \\
+        \\Scrollback: the mouse wheel and Shift+PgUp/Shift+PgDn page the
+        \\session's history. Wheel-down to the bottom, Esc, or typing
+        \\returns to live output. An application that asked for mouse
+        \\reporting still gets the wheel, and a full-screen application
+        \\gets arrow keys for it and Shift+PgUp/PgDn as typed. Because
+        \\the wheel needs mouse reporting, selecting text with the mouse
+        \\needs your terminal's bypass modifier (usually Shift).
+        \\BOO_ATTACH_SCROLLBACK_LINES=n sets how many rows of history the
+        \\client keeps (default 3000); BOO_ATTACH_SCROLLBACK=0 turns all
+        \\of this off.
+        \\
         \\Inside the session, press C-a d to detach. See 'boo help
         \\keys' for all bindings.
         \\
