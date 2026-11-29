@@ -322,51 +322,7 @@ pub const Window = struct {
     /// VT bytes that reproduce this window's visible screen on a
     /// freshly sanitized terminal: contents, styles, cursor, and modes.
     pub fn repaint(self: *Window, alloc: std.mem.Allocator) ![]u8 {
-        var raw: std.Io.Writer.Allocating = .init(alloc);
-        defer raw.deinit();
-
-        var formatter: vt.formatter.TerminalFormatter = .init(&self.term, .{ .emit = .vt });
-        // Repaint the visible screen only. Every canvas drops
-        // scrolled-off rows (attached clients render in the user
-        // terminal's alternate screen and ui views keep no
-        // scrollback), and the formatter always trims trailing blank
-        // rows from its dump. Including history scrolls the canvas,
-        // so whenever the screen ends in blank rows the content lands
-        // shifted up by the trimmed count and the cursor restore below
-        // points at the wrong row; every relative redraw the
-        // application makes after that corrupts the client's view.
-        formatter.content = .{ .selection = self.screenSelection() };
-        formatter.extra = .{
-            // Keep the client's own palette: colors are emitted as
-            // palette references, not redefined.
-            .palette = false,
-            .modes = true,
-            .scrolling_region = true,
-            .tabstops = true,
-            .pwd = false,
-            .keyboard = true,
-            .screen = .all,
-        };
-        try raw.writer.print("{f}", .{formatter});
-
-        // The formatter re-emits alternate-screen modes when the window
-        // is on the alt screen, but the client canvas always shows the
-        // active screen, so screen toggles must never reach it.
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-        try out.writer.writeAll(sanitize_sequence);
-        // The formatter does not emit the title, so without this the
-        // client terminal's title would go stale across reattach and
-        // window switches.
-        try writeTitle(self.title(), &out.writer);
-        var filter: altscreen.Filter = .{};
-        _ = try filter.feed(raw.writer.buffered(), &out.writer);
-
-        // Tabstop and scrolling-region rehydration is emitted after the
-        // screen extras and moves the cursor, so position it last.
-        try self.writeCursorPos(&out.writer);
-
-        return alloc.dupe(u8, out.writer.buffered());
+        return repaintTerminal(alloc, &self.term, self.title());
     }
 
     /// VT bytes that reproduce this window's scrollback HISTORY (the rows
@@ -375,9 +331,11 @@ pub const Window = struct {
     /// up holding the same scrollback, so a wheel-up pages real history
     /// instead of an empty buffer. Returns null when there is no history.
     ///
-    /// Only ui views request this. A plain `boo attach` is raw passthrough
-    /// to the user's real terminal, where replaying history would dump the
-    /// whole buffer onto their screen.
+    /// Only clients that keep a local terminal request this (a ui view, or
+    /// a plain attach with scrollback; see scrollback.zig). Neither paints
+    /// it: a plain attach feeds it to its mirror and shows the visible
+    /// screen only, because dumping history onto the user's real terminal
+    /// would scroll the whole buffer past them.
     pub fn historyReplay(self: *Window, alloc: std.mem.Allocator) !?[]u8 {
         const pages = &self.term.screens.active.pages;
         const br = pages.getBottomRight(.history) orelse return null; // no history
@@ -408,33 +366,83 @@ pub const Window = struct {
         const bytes = try alloc.dupe(u8, out.writer.buffered());
         return bytes;
     }
-
-    /// Selection spanning the visible screen of the active terminal
-    /// screen, so a repaint excludes scrollback history. Null (the
-    /// formatter's dump-everything default) only if the pins cannot
-    /// resolve, which a sized terminal never produces.
-    fn screenSelection(self: *Window) ?vt.Selection {
-        const pages = &self.term.screens.active.pages;
-        const tl = pages.pin(.{ .active = .{ .x = 0, .y = 0 } }) orelse return null;
-        const br = pages.pin(.{ .active = .{
-            .x = self.term.cols - 1,
-            .y = self.term.rows - 1,
-        } }) orelse return null;
-        return vt.Selection.init(tl, br, false);
-    }
-
-    fn writeCursorPos(self: *Window, writer: *std.Io.Writer) !void {
-        const cursor = &self.term.screens.active.cursor;
-        var row: usize = cursor.y;
-        var col: usize = cursor.x;
-        // CUP is relative to the scrolling region in origin mode.
-        if (self.term.modes.get(.origin)) {
-            row -|= self.term.scrolling_region.top;
-            col -|= self.term.scrolling_region.left;
-        }
-        try writer.print("\x1b[{d};{d}H", .{ row + 1, col + 1 });
-    }
 };
+
+/// VT bytes that reproduce this window's visible screen on a
+/// freshly sanitized terminal: contents, styles, cursor, and modes.
+pub fn repaintTerminal(alloc: std.mem.Allocator, term: *vt.Terminal, title: []const u8) ![]u8 {
+    var raw: std.Io.Writer.Allocating = .init(alloc);
+    defer raw.deinit();
+
+    var formatter: vt.formatter.TerminalFormatter = .init(term, .{ .emit = .vt });
+    // Repaint the visible screen only. Every canvas drops
+    // scrolled-off rows (attached clients render in the user
+    // terminal's alternate screen and ui views keep no
+    // scrollback), and the formatter always trims trailing blank
+    // rows from its dump. Including history scrolls the canvas,
+    // so whenever the screen ends in blank rows the content lands
+    // shifted up by the trimmed count and the cursor restore below
+    // points at the wrong row; every relative redraw the
+    // application makes after that corrupts the client's view.
+    formatter.content = .{ .selection = screenSelection(term) };
+    formatter.extra = .{
+        // Keep the client's own palette: colors are emitted as
+        // palette references, not redefined.
+        .palette = false,
+        .modes = true,
+        .scrolling_region = true,
+        .tabstops = true,
+        .pwd = false,
+        .keyboard = true,
+        .screen = .all,
+    };
+    try raw.writer.print("{f}", .{formatter});
+
+    // The formatter re-emits alternate-screen modes when the window
+    // is on the alt screen, but the client canvas always shows the
+    // active screen, so screen toggles must never reach it.
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll(sanitize_sequence);
+    // The formatter does not emit the title, so without this the
+    // client terminal's title would go stale across reattach and
+    // window switches.
+    if (title.len > 0) try writeTitle(title, &out.writer);
+    var filter: altscreen.Filter = .{};
+    _ = try filter.feed(raw.writer.buffered(), &out.writer);
+
+    // Tabstop and scrolling-region rehydration is emitted after the
+    // screen extras and moves the cursor, so position it last.
+    try writeCursorPos(term, &out.writer);
+
+    return alloc.dupe(u8, out.writer.buffered());
+}
+
+/// Selection spanning the visible screen of the active terminal
+/// screen, so a repaint excludes scrollback history. Null (the
+/// formatter's dump-everything default) only if the pins cannot
+/// resolve, which a sized terminal never produces.
+fn screenSelection(term: *vt.Terminal) ?vt.Selection {
+    const pages = &term.screens.active.pages;
+    const tl = pages.pin(.{ .active = .{ .x = 0, .y = 0 } }) orelse return null;
+    const br = pages.pin(.{ .active = .{
+        .x = term.cols - 1,
+        .y = term.rows - 1,
+    } }) orelse return null;
+    return vt.Selection.init(tl, br, false);
+}
+
+fn writeCursorPos(term: *vt.Terminal, writer: *std.Io.Writer) !void {
+    const cursor = &term.screens.active.cursor;
+    var row: usize = cursor.y;
+    var col: usize = cursor.x;
+    // CUP is relative to the scrolling region in origin mode.
+    if (term.modes.get(.origin)) {
+        row -|= term.scrolling_region.top;
+        col -|= term.scrolling_region.left;
+    }
+    try writer.print("\x1b[{d};{d}H", .{ row + 1, col + 1 });
+}
 
 /// OSC 2: set the client terminal's window title. Control bytes are
 /// dropped so the title text cannot terminate or corrupt the sequence.

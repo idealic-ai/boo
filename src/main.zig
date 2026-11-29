@@ -1135,6 +1135,7 @@ test {
     _ = @import("window.zig");
     _ = @import("daemon.zig");
     _ = @import("client.zig");
+    _ = @import("scrollback.zig");
     _ = @import("help.zig");
     _ = @import("ui.zig");
 }

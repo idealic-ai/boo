@@ -8,6 +8,7 @@ const protocol = @import("protocol.zig");
 const ptypkg = @import("pty.zig");
 const window = @import("window.zig");
 const keys = @import("keys.zig");
+const scrollback = @import("scrollback.zig");
 
 const log = std.log.scoped(.client);
 
@@ -93,6 +94,19 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
     // or resize racing a slow attach would otherwise break the
     // connection or miss the initial size.
     const ws = ptypkg.getSize(tty) catch ptypkg.makeWinsize(24, 80);
+
+    // Scrollback: a local mirror of the session (see scrollback.zig),
+    // seeded by the history replay the daemon sends a `.ui` connection.
+    // An older daemon ignores the marker and sends no history, so the
+    // mirror just starts at attach. Best effort: without it the attach
+    // is the plain passthrough it always was.
+    var mirror: ?*scrollback.Mirror = null;
+    if (scrollback.enabled()) {
+        mirror = scrollback.Mirror.create(alloc, ws.row, ws.col) catch null;
+        if (mirror != null) protocol.writeMsg(sock, .ui, "") catch {};
+    }
+    defer if (mirror) |m| m.destroy();
+
     try protocol.writeMsg(sock, .attach, &(protocol.SizePayload{
         .rows = ws.row,
         .cols = ws.col,
@@ -110,6 +124,13 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
     }
     if (leftover_len > 0) protocol.writeMsg(sock, .input, probe_scratch[0..leftover_len]) catch {};
 
+    // The wheel needs mouse reporting on the real terminal. The client
+    // owns it from here: the session's own mouse modes never reach the
+    // terminal (see scrollback.Mirror.out_filter).
+    if (mirror != null) try protocol.writeAll(1, scrollback.mouse_on_sequence);
+    var sink: Sink = .{ .sock = sock, .mirror = mirror, .alloc = alloc };
+    defer sink.outbox.deinit(alloc);
+
     var decoder: protocol.Decoder = .init(alloc);
     defer decoder.deinit();
 
@@ -126,7 +147,16 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
         // poll() ignores negative fds; once stdin is gone we only wait
         // for the daemon's detach acknowledgement.
         fds[0].fd = if (stdin_open) tty else -1;
-        _ = try posix.poll(&fds, -1);
+        // A held escape sequence waits only briefly for its next byte,
+        // so a lone Esc is not delayed.
+        const wait_ms: i32 = if (sink.parser.pending()) scrollback.flush_ms else -1;
+        const ready = try posix.poll(&fds, wait_ms);
+        if (ready == 0 and sink.parser.pending()) {
+            sink.parser.flushPending(&sink) catch {};
+            sink.flush();
+            if (sink.failed) stdin_open = false;
+            continue;
+        }
 
         // Signals.
         if (fds[2].revents != 0) {
@@ -136,6 +166,7 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
                 for (buf[0..n]) |sig| switch (sig) {
                     posix.SIG.WINCH => {
                         const new_ws = ptypkg.getSize(tty) catch continue;
+                        if (mirror) |m| m.resize(new_ws.row, new_ws.col, &sink) catch {};
                         protocol.writeMsg(sock, .resize, &(protocol.SizePayload{
                             .rows = new_ws.row,
                             .cols = new_ws.col,
@@ -154,6 +185,12 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
                 // TTY is gone; ask for an orderly detach.
                 stdin_open = false;
                 protocol.writeMsg(sock, .detach_req, "") catch {};
+            } else if (mirror != null) {
+                // Wheel, Shift+PgUp/PgDn and Esc are the client's;
+                // everything else is forwarded as typed.
+                sink.parser.feed(buf[0..n], &sink) catch {};
+                sink.flush();
+                if (sink.failed) stdin_open = false;
             } else {
                 // The daemon may already have detached this client
                 // and closed the connection while these bytes were
@@ -174,7 +211,11 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
             try decoder.feed(buf[0..n]);
             while (try decoder.next()) |msg| {
                 switch (msg.type) {
-                    .output => try protocol.writeAll(1, msg.payload),
+                    .output => if (mirror) |m|
+                        try m.output(msg.payload, &sink)
+                    else
+                        try protocol.writeAll(1, msg.payload),
+                    .screen => if (mirror) |m| try m.screen(msg.payload, &sink),
                     .detached => {
                         if (std.mem.eql(u8, msg.payload, "stolen")) return .stolen;
                         if (std.mem.eql(u8, msg.payload, "detached-eof")) {
@@ -195,6 +236,47 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
         }
     }
 }
+
+/// What the scrollback mirror acts through: the real terminal on one
+/// side, the session's socket on the other.
+const Sink = struct {
+    sock: posix.fd_t,
+    mirror: ?*scrollback.Mirror,
+    parser: scrollback.Input = .{},
+    /// Input produced while one read is parsed. It goes out as a single
+    /// message, so a sequence the parser held and then replayed reaches
+    /// the session in one piece, like the plain forward it replaces.
+    outbox: std.ArrayList(u8) = .empty,
+    alloc: std.mem.Allocator,
+    /// A write to the session failed; the caller stops forwarding, as it
+    /// does for a plain input write.
+    failed: bool = false,
+
+    pub fn paint(_: *Sink, bytes: []const u8) !void {
+        try protocol.writeAll(1, bytes);
+    }
+
+    pub fn sendInput(self: *Sink, bytes: []const u8) !void {
+        self.outbox.appendSlice(self.alloc, bytes) catch {
+            self.failed = true;
+        };
+    }
+
+    /// Send what `sendInput` gathered.
+    fn flush(self: *Sink) void {
+        defer self.outbox.clearRetainingCapacity();
+        if (self.outbox.items.len == 0) return;
+        protocol.writeMsg(self.sock, .input, self.outbox.items) catch {
+            self.failed = true;
+        };
+    }
+
+    /// Input parser callback.
+    pub fn event(self: *Sink, ev: scrollback.Input.Event) !void {
+        const m = self.mirror orelse return;
+        try m.input(ev, self);
+    }
+};
 
 /// Probe the real terminal for its background color via an OSC 11 query
 /// and parse the reply. Returns null if the terminal does not answer

@@ -3051,3 +3051,213 @@ test "plain attach replays the visible screen only, never scrollback history" {
     try client.waitFor("detached from plain");
     _ = try client.waitExit();
 }
+
+/// Pump output until the terminal's visible screen, as the user would
+/// see it after replaying everything the client wrote, contains every
+/// `present` needle and none of the `absent` ones. Unlike `waitScreen`
+/// it ignores the emulator's own scrollback, which holds rows the
+/// client has since painted over.
+fn waitVisible(
+    alloc: std.mem.Allocator,
+    client: *PtyClient,
+    rows: u16,
+    cols: u16,
+    present: []const []const u8,
+    absent: []const []const u8,
+) !void {
+    var deadline = Deadline.init(default_timeout_ms);
+    while (true) {
+        var term = try vt.Terminal.init(alloc, .{ .cols = cols, .rows = rows });
+        defer term.deinit(alloc);
+        var stream = term.vtStream();
+        defer stream.deinit();
+        stream.nextSlice(client.output.items);
+        const screen = try term.plainString(alloc);
+        defer alloc.free(screen);
+
+        var ok = true;
+        for (present) |needle| {
+            if (std.mem.indexOf(u8, screen, needle) == null) ok = false;
+        }
+        for (absent) |needle| {
+            if (std.mem.indexOf(u8, screen, needle) != null) ok = false;
+        }
+        if (ok) return;
+
+        _ = try client.pump(100);
+        deadline.tick("waiting for the visible screen") catch |err| {
+            std.debug.print("--- visible screen ---\n{s}\n", .{screen});
+            return err;
+        };
+    }
+}
+
+/// A session with 60 numbered lines already scrolled through its shell,
+/// attached by a plain client that has painted the live screen.
+fn attachWithHistory(h: *Harness, name: []const u8) !PtyClient {
+    try h.startDetached(name, &.{"sh"});
+    try h.sendLine(name, "i=1; while [ $i -le 60 ]; do printf 'HIST-%03d\\n' $i; i=$((i+1)); done");
+    const seeded = try h.waitPeekContains(name, "HIST-060");
+    h.alloc.free(seeded);
+    var client = try PtyClient.spawn(h, &.{ "attach", name }, 24, 80);
+    errdefer client.deinit();
+    try client.waitFor("HIST-060");
+    return client;
+}
+
+test "plain attach: wheel-up pages the session's history, wheel-down and Esc return" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+    var client = try attachWithHistory(&h, "hist");
+    defer client.deinit();
+
+    // The client asked the terminal for mouse reporting (the wheel needs
+    // it), in SGR encoding.
+    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1002h\x1b[?1006h") != null);
+
+    // Wheel-up past the top: the oldest line the session still has is on
+    // screen, the live bottom is not, and the hint says how to return.
+    for (0..35) |_| try client.send("\x1b[<64;40;10M");
+    try waitVisible(alloc, &client, 24, 80, &.{ "HIST-001", " scrollback  wheel down or esc to return" }, &.{"HIST-060"});
+
+    // Esc returns to live output.
+    try client.send("\x1b");
+    try waitVisible(alloc, &client, 24, 80, &.{"HIST-060"}, &.{ "HIST-001", "scrollback" });
+
+    // Wheel-down at the bottom is a no-op; wheel-up and back down by the
+    // same distance returns live without Esc.
+    try client.send("\x1b[<64;40;10M\x1b[<64;40;10M");
+    try waitVisible(alloc, &client, 24, 80, &.{"scrollback"}, &.{});
+    try client.send("\x1b[<65;40;10M\x1b[<65;40;10M\x1b[<65;40;10M");
+    try waitVisible(alloc, &client, 24, 80, &.{"HIST-060"}, &.{"scrollback"});
+
+    try client.send("\x01d");
+    try client.waitFor("detached from hist");
+    _ = try client.waitExit();
+}
+
+test "plain attach: Shift+PgUp and Shift+PgDn page, plain PgUp reaches the application" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+    try h.startDetached("pgs", &.{ "sh", "-c", "echo PGS-READY; exec cat -v" });
+    var client = try PtyClient.spawn(&h, &.{ "attach", "pgs" }, 24, 80);
+    defer client.deinit();
+    // Only the session's own output proves the attach replay is over; a
+    // typed echo can come from the test terminal before raw mode.
+    try client.waitFor("PGS-READY");
+    for (1..61) |n| {
+        var buf: [24]u8 = undefined;
+        try client.send(try std.fmt.bufPrint(&buf, "PAGE-{d:0>3}\r", .{n}));
+    }
+    try client.waitFor("PAGE-060");
+
+    // cat -v shows each line twice (the tty's echo and cat's own), so the
+    // top is more than four pages up; over-paging clamps at it.
+    try client.send("\x1b[5;2~" ** 10);
+    try waitVisible(alloc, &client, 24, 80, &.{ "PAGE-001", "scrollback" }, &.{"PAGE-060"});
+    try client.send("\x1b[6;2~" ** 10);
+    try waitVisible(alloc, &client, 24, 80, &.{"PAGE-060"}, &.{"scrollback"});
+
+    // A plain PgUp is the application's: cat -v echoes it as ^[[5~.
+    try client.send("\x1b[5~\r");
+    try waitVisible(alloc, &client, 24, 80, &.{"^[[5~"}, &.{"scrollback"});
+
+    try client.send("\x01d");
+    try client.waitFor("detached from pgs");
+    _ = try client.waitExit();
+}
+
+test "plain attach: typing leaves scrollback and reaches the application" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+    var client = try attachWithHistory(&h, "typing");
+    defer client.deinit();
+
+    for (0..35) |_| try client.send("\x1b[<64;40;10M");
+    try waitVisible(alloc, &client, 24, 80, &.{"scrollback"}, &.{});
+
+    try client.send("echo TYPED-MARKER\r");
+    try waitVisible(alloc, &client, 24, 80, &.{ "TYPED-MARKER", "HIST-060" }, &.{"scrollback"});
+    const peeked = try h.waitPeekContains("typing", "TYPED-MARKER");
+    alloc.free(peeked);
+
+    try client.send("\x01d");
+    try client.waitFor("detached from typing");
+    _ = try client.waitExit();
+}
+
+test "plain attach: an application that asked for mouse reporting gets the wheel" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+    // Turns mouse reporting on, then echoes raw input visibly. The
+    // terminal is canonical, so Enter flushes what was typed.
+    try h.startDetached("mousy", &.{
+        "bash", "-c", "printf '\\033[?1000h\\033[?1006hMOUSE-ON\\n'; exec cat -v",
+    });
+    var client = try PtyClient.spawn(&h, &.{ "attach", "mousy" }, 24, 80);
+    defer client.deinit();
+    try client.waitFor("MOUSE-ON");
+    try client.send("READY\r");
+    try client.waitFor("READY");
+
+    try client.send("\x1b[<64;7;3M\r");
+    try waitVisible(alloc, &client, 24, 80, &.{"^[[<64;7;3M"}, &.{"scrollback"});
+
+    // The application's own mouse toggles never reached the terminal: it
+    // would stop reporting when the application stops asking.
+    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1000h") == null);
+    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1000l") == null);
+
+    try client.send("\x01d");
+    try client.waitFor("detached from mousy");
+    _ = try client.waitExit();
+}
+
+test "plain attach: a full-screen application gets arrow keys for the wheel and Shift+PgUp as typed" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+    try h.startDetached("fullscr", &.{
+        "bash", "-c", "printf '\\033[?1049hALTREADY'; exec cat -v",
+    });
+    const seeded = try h.waitPeekContains("fullscr", "ALTREADY");
+    alloc.free(seeded);
+    var client = try PtyClient.spawn(&h, &.{ "attach", "fullscr" }, 24, 80);
+    defer client.deinit();
+    try client.waitFor("ALTREADY");
+    try client.send("READY\r");
+    try client.waitFor("READY");
+
+    try client.send("\x1b[<64;7;3M\x1b[5;2~\r");
+    const peeked = try h.waitPeekContains("fullscr", "^[[A^[[A^[[A^[[5;2~");
+    alloc.free(peeked);
+    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "scrollback") == null);
+
+    try client.send("\x01d");
+    try client.waitFor("detached from fullscr");
+    _ = try client.waitExit();
+}
+
+test "plain attach: BOO_ATTACH_SCROLLBACK=0 keeps the old passthrough" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+    try h.startDetached("legacy", &.{ "cat", "-v" });
+    var client = try PtyClient.spawnProgram(&h, exe_path, &.{ "attach", "legacy" }, 24, 80, &.{.{ "BOO_ATTACH_SCROLLBACK", "0" }});
+    defer client.deinit();
+    try client.send("hello\r");
+    try client.waitFor("hello");
+    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1002h") == null);
+
+    // The wheel is just bytes for the application again.
+    try client.send("\x1b[<64;7;3M\r");
+    try waitVisible(alloc, &client, 24, 80, &.{"^[[<64;7;3M"}, &.{"scrollback"});
+
+    try client.send("\x01d");
+    try client.waitFor("detached from legacy");
+    _ = try client.waitExit();
+}

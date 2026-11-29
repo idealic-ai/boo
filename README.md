@@ -164,7 +164,9 @@ your terminal <-(raw tty)-> boo client <-(unix socket)-> session daemon
   command: a PTY-attached child whose output feeds a persistent
   `ghostty-vt` `TerminalStream` (`src/window.zig`).
 - While attached, output is passed through to your terminal byte for
-  byte. On attach the daemon sanitizes your terminal and replays the
+  byte. The client also keeps a local `ghostty-vt` mirror of the session
+  (seeded with the daemon's history replay) so the wheel and
+  Shift+PgUp/PgDn can page scrollback; see `src/scrollback.zig`. On attach the daemon sanitizes your terminal and replays the
   screen from libghostty state using its VT `TerminalFormatter`.
 - Terminal queries (DSR, DA, XTWINOPS, ...) while detached are answered
   by libghostty's stream handler; while attached your real terminal
@@ -175,6 +177,10 @@ your terminal <-(raw tty)-> boo client <-(unix socket)-> session daemon
 This is a young project, not a drop-in GNU screen replacement:
 
 - One attached client per session (attaching steals); no `-x` sharing.
+- A plain attach turns on mouse reporting in your terminal so the wheel
+  can scroll history, which means selecting text with the mouse needs
+  the terminal's bypass modifier (usually Shift). `BOO_ATTACH_SCROLLBACK=0`
+  restores the old behavior.
 - One window per session: no splits or tabs inside a session. Run one
   session per task and juggle them with `boo ui`.
 - The `C-a` prefix is not yet configurable, and pasted bytes containing

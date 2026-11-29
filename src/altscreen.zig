@@ -16,17 +16,33 @@ fn isAltScreenMode(param: u16) bool {
     return param == 47 or param == 1047 or param == 1049;
 }
 
+/// Modes that make the terminal report mouse events (X10, button, any
+/// motion, and the UTF-8, SGR, urxvt and pixel encodings).
+fn isMouseMode(param: u16) bool {
+    return switch (param) {
+        9, 1000, 1001, 1002, 1003, 1005, 1006, 1015, 1016 => true,
+        else => false,
+    };
+}
+
 /// Incremental scanner that copies input to a writer, removing any CSI
 /// private mode set/reset (`ESC [ ? Pm h|l`) whose parameter list
 /// contains an alternate-screen mode. Other escape sequences and all
 /// text pass through unchanged. Candidate sequences split across feeds
 /// are carried over to the next call.
 pub const Filter = struct {
+    pub const Strip = enum { alt_screen, mouse };
+
     /// When true, everything after a removed toggle is consumed
     /// without being emitted until `reset` is called. The caller is
     /// expected to follow up with a full repaint that covers the
     /// discarded bytes and to reset the filter at that point.
     discard_after_switch: bool = false,
+
+    /// Which modes the filter removes. The daemon strips alternate-screen
+    /// toggles; a client that owns its terminal's mouse reporting (see
+    /// scrollback.zig) strips the application's mouse modes instead.
+    strip: Strip = .alt_screen,
 
     state: State = .ground,
     discarding: bool = false,
@@ -122,7 +138,9 @@ pub const Filter = struct {
                     },
                     'h', 'l' => {
                         self.state = .ground;
-                        if (self.paramsSwitchScreen()) {
+                        if (self.strip == .mouse) {
+                            try self.emitWithoutMouse(writer, byte);
+                        } else if (self.paramsSwitchScreen()) {
                             // Drop the toggle entirely. Mixed
                             // parameter lists are dropped too; the
                             // follow-up repaint re-emits the other
@@ -183,6 +201,22 @@ pub const Filter = struct {
 
     fn flush(self: *Filter, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try self.emit(writer, self.buf[0..self.len]);
+        self.len = 0;
+    }
+
+    /// Emit the held `ESC [ ? params` with every mouse mode removed from
+    /// the list, or nothing when no other mode is left.
+    fn emitWithoutMouse(self: *Filter, writer: *std.Io.Writer, final: u8) std.Io.Writer.Error!void {
+        var it = std.mem.splitScalar(u8, self.buf[3..self.len], ';');
+        var kept = false;
+        while (it.next()) |param| {
+            const value = std.fmt.parseInt(u16, param, 10) catch null;
+            if (value) |v| if (isMouseMode(v)) continue;
+            try self.emit(writer, if (kept) ";" else "\x1b[?");
+            try self.emit(writer, param);
+            kept = true;
+        }
+        if (kept) try self.emit(writer, &.{final});
         self.len = 0;
     }
 
@@ -267,6 +301,16 @@ test "overlong parameter list is flushed verbatim" {
     var f: Filter = .{};
     const long = "\x1b[?1;2;3;4;5;6;7;8;9;10;11;12h";
     try testFeed(&f, long, long, .{});
+}
+
+test "mouse strip removes mouse modes and keeps the rest" {
+    var f: Filter = .{ .strip = .mouse };
+    try testFeed(&f, "a\x1b[?1000hb\x1b[?1006lc", "abc", .{});
+    try testFeed(&f, "\x1b[?1002;1006;2004h", "\x1b[?2004h", .{});
+    try testFeed(&f, "\x1b[?25l\x1b[?2004h\x1b[?1049h", "\x1b[?25l\x1b[?2004h\x1b[?1049h", .{});
+    try testFeed(&f, "x\x1b[?10", "x", .{});
+    try testFeed(&f, "03hy", "y", .{});
+    try testFeed(&f, "\x1b[0m\x1b[?1000$p", "\x1b[0m\x1b[?1000$p", .{});
 }
 
 test "DECRQM style sequences pass through" {

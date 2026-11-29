@@ -171,6 +171,70 @@ pub const Mouse = struct {
     }
 };
 
+fn sgrButton(m: Mouse) ?vt.input.MouseButton {
+    if (m.isWheel()) {
+        return if (m.code & 1 != 0) .five else .four;
+    }
+    return switch (m.code & 3) {
+        0 => .left,
+        1 => .middle,
+        2 => .right,
+        else => null,
+    };
+}
+
+/// Encode a terminal mouse report for an application that asked for
+/// mouse reporting, using the application's own mouse mode and format
+/// as `term` has tracked them. `cell_x`/`cell_y` are 0-based cells of
+/// the application's screen. Returns the bytes to send (empty when the
+/// mode filters the event out). Shared with the plain attach client
+/// (scrollback.zig).
+pub fn encodeMouse(
+    buf: []u8,
+    term: *vt.Terminal,
+    m: Mouse,
+    cell_x: u16,
+    cell_y: u16,
+    any_button_pressed: bool,
+    last_cell: *?vt.Coordinate,
+) []const u8 {
+    const SizeType = @FieldType(vt.input.MouseEncodeOptions, "size");
+    const size: SizeType = .{
+        .screen = .{
+            .width = @as(u32, term.cols) * cell_px_w,
+            .height = @as(u32, term.rows) * cell_px_h,
+        },
+        .cell = .{ .width = cell_px_w, .height = cell_px_h },
+        .padding = .{},
+    };
+    var opts: vt.input.MouseEncodeOptions = .fromTerminal(term, size);
+    opts.any_button_pressed = any_button_pressed;
+    opts.last_cell = last_cell;
+
+    const event: vt.input.MouseEncodeEvent = .{
+        .action = if (m.release)
+            .release
+        else if (m.isMotion())
+            .motion
+        else
+            .press,
+        .button = sgrButton(m),
+        .mods = .{
+            .shift = m.code & 4 != 0,
+            .alt = m.code & 8 != 0,
+            .ctrl = m.code & 16 != 0,
+        },
+        .pos = .{
+            .x = (@as(f32, @floatFromInt(cell_x)) + 0.5) * cell_px_w,
+            .y = (@as(f32, @floatFromInt(cell_y)) + 0.5) * cell_px_h,
+        },
+    };
+
+    var writer = std.Io.Writer.fixed(buf);
+    vt.input.encodeMouse(&writer, event, opts) catch return "";
+    return writer.buffered();
+}
+
 pub const InputEvent = union(enum) {
     /// Bytes destined for the focused session.
     forward: []const u8,
@@ -867,8 +931,8 @@ pub const View = struct {
 
 // Nominal cell metrics reported to applications that ask for pixel
 // sizes (XTWINOPS, kitty); the same values the daemon reports.
-const cell_px_w = 8;
-const cell_px_h = 16;
+pub const cell_px_w = 8;
+pub const cell_px_h = 16;
 
 // -- Session list -------------------------------------------------------------
 
@@ -1969,42 +2033,8 @@ const Ui = struct {
         const cell_x: u16 = (m.x - 1) -| self.layout.viewportX();
         const cell_y: u16 = m.y - 1;
 
-        const SizeType = @FieldType(vt.input.MouseEncodeOptions, "size");
-        const size: SizeType = .{
-            .screen = .{
-                .width = @as(u32, v.term.cols) * cell_px_w,
-                .height = @as(u32, v.term.rows) * cell_px_h,
-            },
-            .cell = .{ .width = cell_px_w, .height = cell_px_h },
-            .padding = .{},
-        };
-        var opts: vt.input.MouseEncodeOptions = .fromTerminal(&v.term, size);
-        opts.any_button_pressed = self.mouse_pressed;
-        opts.last_cell = &self.mouse_last_cell;
-
-        const event: vt.input.MouseEncodeEvent = .{
-            .action = if (m.release)
-                .release
-            else if (m.isMotion())
-                .motion
-            else
-                .press,
-            .button = sgrButton(m),
-            .mods = .{
-                .shift = m.code & 4 != 0,
-                .alt = m.code & 8 != 0,
-                .ctrl = m.code & 16 != 0,
-            },
-            .pos = .{
-                .x = (@as(f32, @floatFromInt(cell_x)) + 0.5) * cell_px_w,
-                .y = (@as(f32, @floatFromInt(cell_y)) + 0.5) * cell_px_h,
-            },
-        };
-
         var enc_buf: [64]u8 = undefined;
-        var writer = std.Io.Writer.fixed(&enc_buf);
-        vt.input.encodeMouse(&writer, event, opts) catch return;
-        const encoded = writer.buffered();
+        const encoded = encodeMouse(&enc_buf, &v.term, m, cell_x, cell_y, self.mouse_pressed, &self.mouse_last_cell);
         if (encoded.len > 0) v.sendInput(encoded) catch self.markViewLost();
     }
 
@@ -2080,18 +2110,6 @@ const Ui = struct {
         protocol.writeAll(1, seq.items) catch {};
 
         self.setMessage("copied {d} characters", .{text.len});
-    }
-
-    fn sgrButton(m: Mouse) ?vt.input.MouseButton {
-        if (m.isWheel()) {
-            return if (m.code & 1 != 0) .five else .four;
-        }
-        return switch (m.code & 3) {
-            0 => .left,
-            1 => .middle,
-            2 => .right,
-            else => null,
-        };
     }
 
     // -- Daemon output -------------------------------------------------------
