@@ -513,7 +513,9 @@ pub const Mirror = struct {
     pub fn paintHistory(self: *Mirror, handler: anytype) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try out.writer.writeAll("\x1b[0m\x1b[?25l\x1b[H\x1b[2J");
+        // A link the live stream left open must not cover the rows, and
+        // the soft wraps this paints rely on autowrap being on.
+        try out.writer.writeAll("\x1b]8;;\x1b\\\x1b[?7h\x1b[0m\x1b[?25l\x1b[H\x1b[2J");
 
         const pages = &self.term.screens.active.pages;
         const tl = pages.pin(.{ .viewport = .{ .x = 0, .y = 0 } });
@@ -1009,4 +1011,16 @@ test "the history view and the live repaint keep a wrapped link's OSC 8 and soft
     const lat = std.mem.indexOf(u8, live, lopen) orelse return error.TestNoOsc8InLiveRepaint;
     const lend = std.mem.indexOfPos(u8, live, lat + lopen.len, close) orelse return error.TestNoOsc8CloseInLiveRepaint;
     try testing.expect(std.mem.indexOfAny(u8, live[lat + lopen.len .. lend], "\r\n") == null);
+}
+
+test "the history view closes a link the live stream left open and turns autowrap on" {
+    var rec: Recorder = .{ .alloc = testing.allocator };
+    defer rec.deinit();
+    const m = try seeded(testing.allocator, &rec, 100);
+    defer m.destroy();
+    var pump: Pump = .{ .mirror = m, .rec = &rec };
+    rec.clear();
+    try pump.type_(wheel_up);
+    const hist = rec.painted.items;
+    try testing.expect(std.mem.startsWith(u8, hist, "\x1b]8;;\x1b\\\x1b[?7h"));
 }

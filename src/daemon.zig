@@ -826,12 +826,7 @@ pub const Daemon = struct {
         const win = self.liveWindow() orelse return;
         const bytes = (try win.historyReplay(self.alloc)) orelse return;
         defer self.alloc.free(bytes);
-        var i: usize = 0;
-        while (i < bytes.len) {
-            const end = @min(i + protocol.max_payload, bytes.len);
-            conn.send(.output, bytes[i..end]);
-            i = end;
-        }
+        sendOutput(conn, bytes);
     }
 
     fn repaintTo(self: *Daemon, conn: *Conn) !void {
@@ -841,7 +836,7 @@ pub const Daemon = struct {
         // The repaint covers everything fed so far; resume passthrough
         // from a clean slate.
         win.alt_filter.reset();
-        conn.send(.output, bytes);
+        sendOutput(conn, bytes);
         // Repaints accompany every screen identity change (attach,
         // redraw, alt-screen switches), so this keeps the client's
         // picture of the application's screen current.
@@ -911,6 +906,72 @@ pub const Daemon = struct {
         conn.send(.output, seq);
     }
 };
+
+/// Send `bytes` as `output` frames. Nothing here is larger than one
+/// frame may be, so a big repaint goes out in order, in pieces; the
+/// client feeds them to its terminal one after the other.
+fn sendOutput(conn: anytype, bytes: []const u8) void {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const end = @min(i + protocol.max_payload, bytes.len);
+        conn.send(.output, bytes[i..end]);
+        i = end;
+    }
+}
+
+const FrameRecorder = struct {
+    alloc: std.mem.Allocator,
+    sizes: std.ArrayList(usize) = .empty,
+    all: std.ArrayList(u8) = .empty,
+    fn send(self: *FrameRecorder, t: protocol.MsgType, payload: []const u8) void {
+        std.debug.assert(t == .output);
+        self.sizes.append(self.alloc, payload.len) catch unreachable;
+        self.all.appendSlice(self.alloc, payload) catch unreachable;
+    }
+    fn deinit(self: *FrameRecorder) void {
+        self.sizes.deinit(self.alloc);
+        self.all.deinit(self.alloc);
+    }
+};
+
+test "a repaint larger than one frame goes out in frames within the limit" {
+    // Cells of a 200x60 screen alternate between two 250-byte links: the
+    // repaint is about 3 MiB from 12000 cells of text.
+    const alloc = std.testing.allocator;
+    var win: Window = .{
+        .alloc = alloc,
+        .pty_fd = -1,
+        .child_pid = -1,
+        .command_title = "test",
+        .last_output_ms = 0,
+        .term = try @import("ghostty-vt").Terminal.init(alloc, .{ .cols = 200, .rows = 60, .max_scrollback = 512 * 1024 }),
+        .stream = undefined,
+    };
+    defer win.term.deinit(alloc);
+    var stream = win.term.vtStream();
+    defer stream.deinit();
+    var n: usize = 0;
+    for (0..60) |row| {
+        for (0..200) |_| {
+            var buf: [300]u8 = undefined;
+            const seq = try std.fmt.bufPrint(&buf, "\x1b]8;id=i{d};http://e/{d}{s}\x1b\\x", .{ n % 2, n % 2, "u" ** 238 });
+            stream.nextSlice(seq);
+            n += 1;
+        }
+        if (row < 59) stream.nextSlice("\x1b]8;;\x1b\\\r\n");
+    }
+
+    const bytes = try win.repaint(alloc);
+    defer alloc.free(bytes);
+    try std.testing.expect(bytes.len > protocol.max_payload);
+
+    var rec: FrameRecorder = .{ .alloc = alloc };
+    defer rec.deinit();
+    sendOutput(&rec, bytes);
+    try std.testing.expect(rec.sizes.items.len > 1);
+    for (rec.sizes.items) |sz| try std.testing.expect(sz <= protocol.max_payload);
+    try std.testing.expectEqualSlices(u8, bytes, rec.all.items);
+}
 
 test "Conn.send queues output without blocking and flushes in order" {
     const alloc = std.testing.allocator;

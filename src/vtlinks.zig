@@ -66,15 +66,54 @@ fn open(w: *std.Io.Writer, l: Link) std.Io.Writer.Error!void {
 
 const close_seq = "\x1b]8;;\x1b\\";
 
-/// Write `formatter`'s output to `out`, unwrapped and with OSC 8.
-/// `formatter` must be a VT formatter with no pin map.
+/// Whether anything on the active screen needs the pass: a soft-wrapped
+/// row or a row with a hyperlink. Without either, the formatter's own
+/// output is already right and the per-byte pin map is not worth its cost.
+fn needsPass(term: *const vt.Terminal) bool {
+    const pages = &term.screens.active.pages;
+    var it = pages.rowIterator(.right_down, .{ .screen = .{} }, null);
+    while (it.next()) |pin| {
+        const row = pin.rowAndCell().row;
+        if (row.wrap or row.hyperlink) return true;
+    }
+    return false;
+}
+
+/// Whether the soft break after the row `pin` sits on can be left to the
+/// outer terminal: the row is wrapped and runs to the edge, and the row
+/// below it has text. A wrapped row whose continuation was erased keeps
+/// its flag but not its meaning, and joining it would lose the blank row.
+fn joinsNext(pin: vt.Pin) bool {
+    const page = &pin.node.data;
+    if (!pin.rowAndCell().row.wrap) return false;
+    var last = pin;
+    last.x = page.size.cols - 1;
+    const lc = last.rowAndCell().cell;
+    if (!lc.hasText() and lc.wide != .spacer_head) return false;
+    const below = pin.down(1) orelse return false;
+    const bpage = &below.node.data;
+    var x: usize = 0;
+    while (x < bpage.size.cols) : (x += 1) {
+        var p = below;
+        p.x = @intCast(x);
+        if (p.rowAndCell().cell.hasText()) return true;
+    }
+    return false;
+}
+
+/// Write `formatter`'s output to `out`, with the soft wraps left to the
+/// outer terminal and with OSC 8. `formatter` must be a VT formatter with
+/// no pin map. The outer terminal must have autowrap on while this is
+/// painted; a screen with autowrap off is left with its row breaks.
 pub fn format(
     alloc: std.mem.Allocator,
     formatter: TerminalFormatter,
     out: *std.Io.Writer,
 ) !void {
     var f = formatter;
-    f.opts.unwrap = true;
+    f.opts.unwrap = false;
+    if (!needsPass(formatter.terminal)) return out.print("{f}", .{f});
+    const join = formatter.terminal.modes.get(.wraparound);
 
     var pins: std.ArrayList(vt.Pin) = .empty;
     defer pins.deinit(alloc);
@@ -85,18 +124,34 @@ pub fn format(
     try f.format(&buf.writer);
     const bytes = buf.writer.buffered();
     // The map is one pin per byte. If it ever is not, a link cannot be
-    // placed, so fall back to the plain bytes rather than misplace one.
+    // placed, so write the formatter's bytes as they are, row breaks
+    // and all, rather than misplace one.
     if (pins.items.len != bytes.len) return out.writeAll(bytes);
 
     const State = enum { ground, esc, csi, osc, osc_esc, other };
     var state: State = .ground;
     var current: ?Link = null;
-    for (bytes, pins.items) |c, pin| {
+    // Position within an OSC body, and whether it is OSC 8.
+    var osc_at: usize = 0;
+    var osc8 = false;
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 1) {
+        const c = bytes[i];
+        const pin = pins.items[i];
         switch (state) {
             .ground => switch (c) {
                 0x1b => state = .esc,
-                '\r', '\n' => {
+                '\r' => {
+                    if (join and i + 1 < bytes.len and bytes[i + 1] == '\n' and joinsNext(pin)) {
+                        // Leave the break to the outer terminal's wrap.
+                        i += 1;
+                        continue;
+                    }
                     // A link ends with its row's text, never over a break.
+                    if (current != null) try out.writeAll(close_seq);
+                    current = null;
+                },
+                '\n' => {
                     if (current != null) try out.writeAll(close_seq);
                     current = null;
                 },
@@ -113,7 +168,11 @@ pub fn format(
             },
             .esc => state = switch (c) {
                 '[' => .csi,
-                ']' => .osc,
+                ']' => blk: {
+                    osc_at = 0;
+                    osc8 = false;
+                    break :blk .osc;
+                },
                 '(', ')', '#' => .other,
                 else => .ground,
             },
@@ -123,9 +182,18 @@ pub fn format(
                 state = .ground;
             },
             .osc => switch (c) {
-                0x07 => state = .ground,
-                0x1b => state = .osc_esc,
-                else => {},
+                0x07, 0x1b => {
+                    // The formatter's own OSC 8 (it re-opens the cursor's
+                    // link after the content) replaces whatever is open,
+                    // so there is nothing of ours left to close.
+                    if (osc8) current = null;
+                    state = if (c == 0x07) .ground else .osc_esc;
+                },
+                else => {
+                    if (osc_at == 0 and c == '8') osc8 = true;
+                    if (osc_at == 1 and c != ';') osc8 = false;
+                    osc_at += 1;
+                },
             },
             .osc_esc => state = .ground,
         }
@@ -173,7 +241,7 @@ test "neighbouring links with different uris or ids are separate, text outside h
     );
 }
 
-test "output without links is the formatter's output, unwrapped" {
+test "output without links is the formatter's output, wrap left to the terminal" {
     const alloc = std.testing.allocator;
     var term = try vt.Terminal.init(alloc, .{ .cols = 10, .rows = 3 });
     defer term.deinit(alloc);

@@ -1133,6 +1133,7 @@ test {
     _ = @import("oscquery.zig");
     _ = @import("osc52.zig");
     _ = @import("window.zig");
+    _ = @import("vtlinks.zig");
     _ = @import("daemon.zig");
     _ = @import("client.zig");
     _ = @import("scrollback.zig");

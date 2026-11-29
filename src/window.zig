@@ -815,14 +815,131 @@ test "repaint keeps a wrapped link's OSC 8 and soft wraps" {
     try std.testing.expect(rowWraps(&canvas, 0));
     try std.testing.expect(rowWraps(&canvas, 1));
     try std.testing.expect(rowWraps(&canvas, 2));
-    for ([_]u16{ 0, 1, 2 }) |y| {
-        const uri = linkUriAt(&canvas, 5, y) orelse return error.TestNoLinkOnCell;
+    // Every cell of the link, and not the space after it.
+    for (0..wrapped_link.len) |i| {
+        const uri = linkUriAt(&canvas, @intCast(i % 20), @intCast(i / 20)) orelse return error.TestNoLinkOnCell;
         try std.testing.expectEqualStrings(wrapped_link, uri);
     }
+    try std.testing.expect(linkUriAt(&canvas, @intCast(wrapped_link.len % 20), @intCast(wrapped_link.len / 20)) == null);
     // And the same row text, joined, equals what the emulator holds.
     const want = try term.plainString(alloc);
     defer alloc.free(want);
     const got = try canvas.plainString(alloc);
     defer alloc.free(got);
     try std.testing.expectEqualStrings(want, got);
+}
+
+/// Test helper: replay `win`'s repaint on a fresh canvas of its size and
+/// require the same text and the same cursor.
+fn expectRepaintRoundTrip(cols: u16, rows: u16, input: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var term = try vt.Terminal.init(alloc, .{ .cols = cols, .rows = rows });
+    defer term.deinit(alloc);
+    var stream = term.vtStream();
+    defer stream.deinit();
+    stream.nextSlice(input);
+
+    const bytes = try repaintTerminal(alloc, &term, "");
+    defer alloc.free(bytes);
+    var canvas = try vt.Terminal.init(alloc, .{ .cols = cols, .rows = rows });
+    defer canvas.deinit(alloc);
+    var cs = canvas.vtStream();
+    defer cs.deinit();
+    cs.nextSlice(bytes);
+
+    const want = try term.plainString(alloc);
+    defer alloc.free(want);
+    const got = try canvas.plainString(alloc);
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(want, got);
+    try std.testing.expectEqual(term.screens.active.cursor.y, canvas.screens.active.cursor.y);
+    try std.testing.expectEqual(term.screens.active.cursor.x, canvas.screens.active.cursor.x);
+}
+
+test "repaint keeps the rows when a wrapped row's continuation was erased" {
+    // The wrap flag stays on row 0 over a blank row 1; joining them would
+    // lose the blank row and shift everything below it up.
+    try expectRepaintRoundTrip(10, 6, "aaaaaaaaaabbbbbbbbbbccc\x1b[2;1H\x1b[2K\x1b[5;1Hzz");
+}
+
+test "repaint keeps the rows after a shell-style cleared tail" {
+    try expectRepaintRoundTrip(10, 6, "aaaaaaaaaabbbbb\x1b[2;1H\x1b[K\x1b[3;1Hout\r\nnext");
+}
+
+test "repaint keeps the rows after an Ink-style erase-up and redraw" {
+    try expectRepaintRoundTrip(
+        10,
+        6,
+        "aaaaaaaaaabbbbbbbbbbccc\r\nlast2\x1b[1A\x1b[2K\x1b[1A\x1b[2K\rnew",
+    );
+}
+
+test "repaint keeps three rows when autowrap is off" {
+    try expectRepaintRoundTrip(10, 4, "aaaaaaaaaabbbbbbbbbbccc\x1b[?7l");
+}
+
+test "repaint leaves the cursor's own hyperlink open" {
+    // The app opened a link and is still writing it. The repaint ends by
+    // re-opening it for the cursor; a later close would drop it, and the
+    // text the app prints next would lose its link.
+    const alloc = std.testing.allocator;
+    var term = try vt.Terminal.init(alloc, .{ .cols = 20, .rows = 4 });
+    defer term.deinit(alloc);
+    var stream = term.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("hi \x1b]8;id=k;http://a/\x1b\\link");
+    try std.testing.expect(term.screens.active.cursor.hyperlink != null);
+
+    const bytes = try repaintTerminal(alloc, &term, "");
+    defer alloc.free(bytes);
+    var canvas = try vt.Terminal.init(alloc, .{ .cols = 20, .rows = 4 });
+    defer canvas.deinit(alloc);
+    var cs = canvas.vtStream();
+    defer cs.deinit();
+    cs.nextSlice(bytes);
+    try std.testing.expect(canvas.screens.active.cursor.hyperlink != null);
+}
+
+test "historyReplay keeps a wrapped link in the scrollback it rebuilds" {
+    const alloc = std.testing.allocator;
+    var win: Window = .{
+        .alloc = alloc,
+        .pty_fd = -1,
+        .child_pid = -1,
+        .command_title = "test",
+        .last_output_ms = 0,
+        .term = try vt.Terminal.init(alloc, .{ .cols = 20, .rows = 5, .max_scrollback = 512 * 1024 }),
+        .stream = undefined,
+    };
+    defer win.term.deinit(alloc);
+    var stream = win.term.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\x1b]8;id=k1;" ++ wrapped_link ++ "\x1b\\" ++ wrapped_link ++ "\x1b]8;;\x1b\\ tail\r\n");
+    stream.nextSlice("L1\r\nL2\r\nL3\r\nL4\r\nL5\r\nL6\r\nL7\r\nL8");
+
+    const history = (try win.historyReplay(alloc)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(history);
+    const repaint = try win.repaint(alloc);
+    defer alloc.free(repaint);
+    var canvas = try vt.Terminal.init(alloc, .{ .cols = 20, .rows = 5, .max_scrollback = 512 * 1024 });
+    defer canvas.deinit(alloc);
+    var cs = canvas.vtStream();
+    defer cs.deinit();
+    cs.nextSlice(history);
+    cs.nextSlice(repaint);
+
+    // The link covers the first 65 cells of the screen (rows 0-3 of 20
+    // columns), the 65 characters of the second copy included.
+    var linked: usize = 0;
+    for (0..130) |i| {
+        const pin = canvas.screens.active.pages.pin(.{ .screen = .{
+            .x = @intCast(i % 20),
+            .y = @intCast(i / 20),
+        } }).?;
+        const rac = pin.rowAndCell();
+        if (pin.node.data.lookupHyperlink(rac.cell) != null) linked += 1;
+    }
+    // First copy is the uri text inside the OSC, not cells; the cells
+    // are the 65 characters of the second copy, then " tail" unlinked.
+    try std.testing.expectEqual(@as(usize, wrapped_link.len), linked);
 }
