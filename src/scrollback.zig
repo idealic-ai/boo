@@ -29,6 +29,7 @@ const vt = @import("ghostty-vt");
 const altscreen = @import("altscreen.zig");
 const ui = @import("ui.zig");
 const window = @import("window.zig");
+const vtlinks = @import("vtlinks.zig");
 
 /// Rows per wheel tick, the same as `boo ui`.
 pub const wheel_lines = 3;
@@ -524,7 +525,7 @@ pub const Mirror = struct {
             var formatter: vt.formatter.TerminalFormatter = .init(&self.term, .{ .emit = .vt });
             formatter.content = .{ .selection = vt.Selection.init(tl.?, br.?, false) };
             formatter.extra = .none;
-            try out.writer.print("{f}", .{formatter});
+            try vtlinks.format(self.alloc, formatter, &out.writer);
         }
         try out.writer.print(
             "\x1b[0m\x1b[{d};1H\x1b[7m\x1b[K scrollback  wheel down or esc to return \x1b[0m",
@@ -939,4 +940,73 @@ test "the live repaint keeps mouse reporting owned by the client" {
     try testing.expect(std.mem.indexOf(u8, rec.painted.items, "\x1b[?1000") == null);
     try testing.expect(std.mem.indexOf(u8, rec.painted.items, "\x1b[?1002") == null);
     try testing.expect(std.mem.indexOf(u8, rec.painted.items, "\x1b[?1006") == null);
+}
+
+test "the history view and the live repaint keep a wrapped link's OSC 8 and soft wraps" {
+    const link = "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/end";
+    var rec: Recorder = .{ .alloc = testing.allocator };
+    defer rec.deinit();
+    const m = try Mirror.create(testing.allocator, 10, 50);
+    defer m.destroy();
+    // The link wraps over two 50-column rows (the hint needs the width too), then enough lines to push
+    // it into history.
+    try m.output("\x1b]8;id=k1;" ++ link ++ "\x1b\\" ++ link ++ "\x1b]8;;\x1b\\ tail\r\n", &rec);
+    for (1..31) |n| {
+        var buf: [32]u8 = undefined;
+        try m.output(try std.fmt.bufPrint(&buf, "line {d}\r\n", .{n}), &rec);
+    }
+    try m.screen("primary", &rec);
+    var pump: Pump = .{ .mirror = m, .rec = &rec };
+
+    const open = "\x1b]8;id=k1;" ++ link ++ "\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+
+    // Wheel up until the link is on the viewport.
+    var hist: []const u8 = "";
+    for (0..30) |_| {
+        rec.clear();
+        try pump.type_(wheel_up);
+        hist = rec.painted.items;
+        if (std.mem.indexOf(u8, hist, "example.com") != null) break;
+    }
+    // The link's last row enters at the top first; one more tick brings
+    // in the row that wraps into it.
+    rec.clear();
+    try pump.type_(wheel_up);
+    hist = rec.painted.items;
+    const at = std.mem.indexOf(u8, hist, open) orelse return error.TestNoOsc8InHistoryView;
+    const end = std.mem.indexOfPos(u8, hist, at + open.len, close) orelse return error.TestNoOsc8CloseInHistoryView;
+    try testing.expect(std.mem.indexOfAny(u8, hist[at + open.len .. end], "\r\n") == null);
+
+    // The wrap survives: replay the view on a canvas of the same width.
+    var canvas = try vt.Terminal.init(testing.allocator, .{ .cols = 50, .rows = 10 });
+    defer canvas.deinit(testing.allocator);
+    var cs = canvas.vtStream();
+    defer cs.deinit();
+    cs.nextSlice(hist[std.mem.lastIndexOf(u8, hist, "\x1b[H\x1b[2J") orelse 0 ..]);
+    // Some row of the view holds the link and is soft-wrapped into the
+    // next one.
+    var wrapped_linked = false;
+    for (0..9) |y| {
+        const pin = canvas.screens.active.pages.pin(.{ .active = .{ .x = 0, .y = @intCast(y) } }).?;
+        const rac = pin.rowAndCell();
+        if (rac.row.wrap and pin.node.data.lookupHyperlink(rac.cell) != null) wrapped_linked = true;
+    }
+    try testing.expect(wrapped_linked);
+
+    // Back to live: the link has scrolled off the live screen, so
+    // make a fresh link there and repaint.
+    for (0..40) |_| try pump.type_(wheel_down);
+    try testing.expect(!m.scrolled());
+    try m.output("\x1b]8;id=k2;" ++ link ++ "\x1b\\" ++ link ++ "\x1b]8;;\x1b\\ tail\r\n", &rec);
+    try pump.type_(wheel_up);
+    while (m.scrolled()) {
+        rec.clear();
+        try pump.type_(wheel_down);
+    }
+    const live = rec.painted.items;
+    const lopen = "\x1b]8;id=k2;" ++ link ++ "\x1b\\";
+    const lat = std.mem.indexOf(u8, live, lopen) orelse return error.TestNoOsc8InLiveRepaint;
+    const lend = std.mem.indexOfPos(u8, live, lat + lopen.len, close) orelse return error.TestNoOsc8CloseInLiveRepaint;
+    try testing.expect(std.mem.indexOfAny(u8, live[lat + lopen.len .. lend], "\r\n") == null);
 }

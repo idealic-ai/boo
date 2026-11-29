@@ -10,6 +10,7 @@ const altscreen = @import("altscreen.zig");
 const oscquery = @import("oscquery.zig");
 const ptypkg = @import("pty.zig");
 const protocol = @import("protocol.zig");
+const vtlinks = @import("vtlinks.zig");
 
 const log = std.log.scoped(.window);
 
@@ -351,7 +352,7 @@ pub const Window = struct {
         var formatter: vt.formatter.TerminalFormatter = .init(&self.term, .{ .emit = .vt });
         formatter.content = .{ .selection = sel };
         formatter.extra = .none;
-        try out.writer.print("{f}", .{formatter});
+        try vtlinks.format(alloc, formatter, &out.writer);
 
         // The history selection reproduces as a stream that fills the
         // canvas's visible screen with its last rows; the repaint that
@@ -396,7 +397,7 @@ pub fn repaintTerminal(alloc: std.mem.Allocator, term: *vt.Terminal, title: []co
         .keyboard = true,
         .screen = .all,
     };
-    try raw.writer.print("{f}", .{formatter});
+    try vtlinks.format(alloc, formatter, &raw.writer);
 
     // The formatter re-emits alternate-screen modes when the window
     // is on the alt screen, but the client canvas always shows the
@@ -753,4 +754,75 @@ test "color-scheme DSR answered from background luminance" {
     win.feed("\x1b[?996n");
     const n2 = try posix.read(read_fd, &buf);
     try std.testing.expectEqualStrings("\x1b[?997;1n", buf[0..n2]);
+}
+
+/// Test helper: the OSC 8 uri of the cell at (x, y) of the active screen.
+fn linkUriAt(term: *vt.Terminal, x: u16, y: u16) ?[]const u8 {
+    const pin = term.screens.active.pages.pin(.{ .active = .{ .x = x, .y = y } }) orelse return null;
+    const rac = pin.rowAndCell();
+    const id = pin.node.data.lookupHyperlink(rac.cell) orelse return null;
+    const link = pin.node.data.hyperlink_set.get(pin.node.data.memory, id);
+    return link.uri.offset.ptr(pin.node.data.memory)[0..link.uri.len];
+}
+
+/// Test helper: whether the row at y of the active screen is soft-wrapped
+/// into the next one.
+fn rowWraps(term: *vt.Terminal, y: u16) bool {
+    const pin = term.screens.active.pages.pin(.{ .active = .{ .x = 0, .y = y } }).?;
+    return pin.rowAndCell().row.wrap;
+}
+
+const wrapped_link = "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/end";
+
+test "repaint keeps a wrapped link's OSC 8 and soft wraps" {
+    // A link longer than the screen is wide wraps over several rows.
+    // Ghostty's formatter drops hyperlinks from VT output and ends every
+    // row with CRLF, so a repainted link is plain text cut at the row
+    // edge. The repaint must carry the open, the uri and the close, no
+    // line break inside the link, and the wrap flag on the rows.
+    const alloc = std.testing.allocator;
+
+    var term = try vt.Terminal.init(alloc, .{ .cols = 20, .rows = 12 });
+    defer term.deinit(alloc);
+    var stream = term.vtStream();
+    defer stream.deinit();
+    stream.nextSlice("\x1b]8;id=k1;" ++ wrapped_link ++ "\x1b\\" ++ wrapped_link ++ "\x1b]8;;\x1b\\ tail\r\n" ++
+        "plain " ++ wrapped_link ++ " end\r\nbye");
+
+    const bytes = try repaintTerminal(alloc, &term, "");
+    defer alloc.free(bytes);
+
+    const open = "\x1b]8;id=k1;" ++ wrapped_link ++ "\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const at = std.mem.indexOf(u8, bytes, open) orelse return error.TestNoOsc8Open;
+    const after = at + open.len;
+    const end = std.mem.indexOfPos(u8, bytes, after, close) orelse return error.TestNoOsc8Close;
+    // The link's own text, not the CRLF between rows, sits inside.
+    try std.testing.expect(std.mem.indexOfAny(u8, bytes[after..end], "\r\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes[after..end], wrapped_link) != null);
+
+    // Replayed on a canvas of the same width, the link is whole and the
+    // rows are soft-wrapped, which is what a terminal's own link
+    // detection and reflow work from.
+    var canvas = try vt.Terminal.init(alloc, .{ .cols = 20, .rows = 12 });
+    defer canvas.deinit(alloc);
+    var cs = canvas.vtStream();
+    defer cs.deinit();
+    cs.nextSlice(bytes);
+
+    // The link is 65 characters: it fills rows 0-3 of 20 columns, and
+    // the first three rows wrap into the next.
+    try std.testing.expect(rowWraps(&canvas, 0));
+    try std.testing.expect(rowWraps(&canvas, 1));
+    try std.testing.expect(rowWraps(&canvas, 2));
+    for ([_]u16{ 0, 1, 2 }) |y| {
+        const uri = linkUriAt(&canvas, 5, y) orelse return error.TestNoLinkOnCell;
+        try std.testing.expectEqualStrings(wrapped_link, uri);
+    }
+    // And the same row text, joined, equals what the emulator holds.
+    const want = try term.plainString(alloc);
+    defer alloc.free(want);
+    const got = try canvas.plainString(alloc);
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(want, got);
 }
