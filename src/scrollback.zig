@@ -59,6 +59,13 @@ fn historyBytes(cols: u16) usize {
     return lines * @as(usize, @max(cols, 1)) * 16;
 }
 
+/// Whether an application's own mouse reporting also takes the wheel on
+/// the primary screen. Off unless BOO_ATTACH_WHEEL=app.
+fn wheelToApp() bool {
+    const v = std.posix.getenv("BOO_ATTACH_WHEEL") orelse return false;
+    return std.mem.eql(u8, v, "app");
+}
+
 /// Whether a plain attach should do any of this. On unless
 /// BOO_ATTACH_SCROLLBACK is set to 0.
 pub fn enabled() bool {
@@ -436,7 +443,12 @@ pub const Mirror = struct {
     fn mouse(self: *Mirror, m: ui.Mouse, handler: anytype) !void {
         // An application that asked for mouse reporting gets its
         // events, wheel included, as it does under `boo ui`.
-        if (self.term.flags.mouse_event != .none) {
+        // The wheel is the exception for an application on the primary
+        // screen (an inline chat or agent UI): its history lives in the
+        // scrollback here, and the application has no scrolling of its
+        // own to hand it to. BOO_ATTACH_WHEEL=app turns that off.
+        const wheel_is_ours = m.isWheel() and !self.app_alt and !wheelToApp();
+        if (self.term.flags.mouse_event != .none and !wheel_is_ours) {
             try self.leave(handler);
             if (!m.isWheel() and !m.isMotion()) self.mouse_pressed = !m.release;
             var buf: [64]u8 = undefined;
@@ -796,7 +808,7 @@ test "Shift+PgUp and Shift+PgDn page the history" {
     try testing.expectEqual(@as(usize, 0), rec.sent.items.len);
 }
 
-test "an application with mouse reporting gets the wheel, and history stays put" {
+test "an application with mouse reporting on the primary screen: the wheel pages history, clicks reach it" {
     var rec: Recorder = .{ .alloc = testing.allocator };
     defer rec.deinit();
     const m = try seeded(testing.allocator, &rec, 100);
@@ -811,14 +823,32 @@ test "an application with mouse reporting gets the wheel, and history stays put"
     rec.clear();
 
     try pump.type_(wheel_up);
-    try testing.expect(!m.scrolled());
-    try testing.expectEqualStrings("\x1b[<64;5;5M", rec.sent.items);
-    try testing.expectEqual(@as(usize, 0), rec.painted.items.len);
+    try testing.expect(m.scrolled());
+    try testing.expectEqual(@as(usize, 0), rec.sent.items.len);
+    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "scrollback  wheel down or esc") != null);
 
-    // A click goes through too.
+    // A click goes through to the application and leaves the history view.
     rec.clear();
     try pump.type_("\x1b[<0;2;3M\x1b[<0;2;3m");
     try testing.expectEqualStrings("\x1b[<0;2;3M\x1b[<0;2;3m", rec.sent.items);
+    try testing.expect(!m.scrolled());
+}
+
+test "a full-screen application with mouse reporting gets the wheel" {
+    var rec: Recorder = .{ .alloc = testing.allocator };
+    defer rec.deinit();
+    const m = try seeded(testing.allocator, &rec, 100);
+    defer m.destroy();
+    var pump: Pump = .{ .mirror = m, .rec = &rec };
+
+    rec.clear();
+    try m.screen("alt", &rec);
+    try m.output("\x1b[?1002h\x1b[?1006h", &rec);
+    rec.clear();
+    try pump.type_(wheel_up);
+    try testing.expect(!m.scrolled());
+    try testing.expectEqualStrings("\x1b[<64;5;5M", rec.sent.items);
+    try testing.expectEqual(@as(usize, 0), rec.painted.items.len);
 }
 
 test "without mouse reporting clicks are dropped, not sent to the application" {

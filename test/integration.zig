@@ -3192,14 +3192,14 @@ test "plain attach: typing leaves scrollback and reaches the application" {
     _ = try client.waitExit();
 }
 
-test "plain attach: an application that asked for mouse reporting gets the wheel" {
+test "plain attach: a full-screen application that asked for mouse reporting gets the wheel" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc);
     defer h.deinit();
     // Turns mouse reporting on, then echoes raw input visibly. The
     // terminal is canonical, so Enter flushes what was typed.
     try h.startDetached("mousy", &.{
-        "bash", "-c", "printf '\\033[?1000h\\033[?1006hMOUSE-ON\\n'; exec cat -v",
+        "bash", "-c", "printf '\\033[?1049h\\033[?1000h\\033[?1006hMOUSE-ON\\n'; exec cat -v",
     });
     var client = try PtyClient.spawn(&h, &.{ "attach", "mousy" }, 24, 80);
     defer client.deinit();
@@ -3219,6 +3219,30 @@ test "plain attach: an application that asked for mouse reporting gets the wheel
 
     try client.send("\x01d");
     try client.waitFor("detached from mousy");
+    _ = try client.waitExit();
+}
+
+test "plain attach: the wheel pages history under an application that asked for mouse reporting on the primary screen" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+    try h.startDetached("mousyhist", &.{
+        "bash", "-c", "seq -f 'HIST-%03g' 1 60; printf '\\033[?1002h\\033[?1006hMOUSE-ON\\n'; exec cat -v",
+    });
+    const seeded = try h.waitPeekContains("mousyhist", "MOUSE-ON");
+    alloc.free(seeded);
+    var client = try PtyClient.spawn(&h, &.{ "attach", "mousyhist" }, 24, 80);
+    defer client.deinit();
+    try client.waitFor("MOUSE-ON");
+
+    for (0..35) |_| try client.send("\x1b[<64;40;10M");
+    try waitVisible(alloc, &client, 24, 80, &.{ "HIST-001", " scrollback  wheel down or esc to return" }, &.{"HIST-060"});
+
+    try client.send("\x1b");
+    try waitVisible(alloc, &client, 24, 80, &.{"HIST-060"}, &.{"scrollback"});
+
+    try client.send("\x01d");
+    try client.waitFor("detached from mousyhist");
     _ = try client.waitExit();
 }
 

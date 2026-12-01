@@ -106,9 +106,12 @@ pub const commands = [_]Entry{
         \\
         \\Scrollback: the mouse wheel and Shift+PgUp/Shift+PgDn page the
         \\session's history. Wheel-down to the bottom, Esc, or typing
-        \\returns to live output. An application that asked for mouse
-        \\reporting still gets the wheel, and a full-screen application
-        \\gets arrow keys for it and Shift+PgUp/PgDn as typed. Because
+        \\returns to live output. On the primary screen the wheel pages
+        \\history even when the application asked for mouse reporting
+        \\(clicks still reach it; BOO_ATTACH_WHEEL=app sends the wheel to
+        \\it too). A full-screen application that asked for mouse
+        \\reporting gets the wheel; one that did not gets arrow keys for
+        \\it and Shift+PgUp/PgDn as typed. Because
         \\the wheel needs mouse reporting, selecting text with the mouse
         \\needs your terminal's bypass modifier (usually Shift).
         \\BOO_ATTACH_SCROLLBACK_LINES=n sets how many rows of history the
