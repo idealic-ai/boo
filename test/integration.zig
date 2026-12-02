@@ -3328,3 +3328,59 @@ test "plain attach: tracking mode mirrors the application's, and an unasked clic
     try b.waitFor("detached from motion");
     _ = try b.waitExit();
 }
+
+test "plain attach: libghostty's logs never reach the client's stderr" {
+    // Every distinct OSC 8 link takes hyperlink room in a terminal page;
+    // when a page runs out, libghostty logs "adjusting page capacity" at
+    // info level through std.log, which writes to stderr. During an
+    // attach that stderr is the user's terminal, so the line painted
+    // over the session. The client's stderr goes to a file here so it
+    // can be read back after the detach.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    const script_path = try std.fmt.allocPrint(alloc, "{s}/links.sh", .{h.dir});
+    defer alloc.free(script_path);
+    try std.fs.cwd().writeFile(.{
+        .sub_path = script_path,
+        .data =
+        \\echo LINKS-READY
+        \\read go
+        \\i=0
+        \\while [ $i -lt 60 ]; do
+        \\  printf '\033]8;id=l%d;https://example.com/%d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\033\\link %d\033]8;;\033\\\n' $i $i $i
+        \\  i=$((i+1))
+        \\done
+        \\echo LINKS-DONE
+        \\exec cat
+        \\
+        ,
+    });
+    try h.startDetached("links", &.{ "sh", script_path });
+    const ready = try h.waitPeekContains("links", "LINKS-READY");
+    alloc.free(ready);
+
+    const err_path = try std.fmt.allocPrint(alloc, "{s}/attach.err", .{h.dir});
+    defer alloc.free(err_path);
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_abs = try std.fs.cwd().realpath(exe_path, &exe_buf);
+    const script = try std.fmt.allocPrint(alloc, "exec '{s}' attach links 2>'{s}'", .{ exe_abs, err_path });
+    defer alloc.free(script);
+    var client = try PtyClient.spawnProgram(&h, "/bin/sh", &.{ "-c", script }, 24, 80, &.{});
+    defer client.deinit();
+    try client.waitFor("LINKS-READY");
+
+    // The links arrive while attached, so every one passes the client.
+    try client.send("go\r");
+    try client.waitFor("LINKS-DONE");
+
+    // The detach notice goes to the file with everything else.
+    try client.send("\x01d");
+    _ = try client.waitExit();
+
+    const err_text = try std.fs.cwd().readFileAlloc(alloc, err_path, 1 << 20);
+    defer alloc.free(err_text);
+    // Only the closing notice, printed after the terminal is restored.
+    try std.testing.expectEqualStrings("[detached from links]\n", err_text);
+}
