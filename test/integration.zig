@@ -3346,18 +3346,23 @@ fn writeHook(h: *Harness, name: []const u8, body: []const u8) !void {
     try f.writeAll(body);
 }
 
-test "C-a R: one press only arms, a second press runs the hook with BOO set" {
+test "C-a R: one press only arms, a second press runs the hook with BOO set, and nothing is typed into the pane" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc);
     defer h.deinit();
 
     const out = try std.fmt.allocPrint(alloc, "{s}/restart.out", .{h.dir});
     defer alloc.free(out);
+    const got = try std.fmt.allocPrint(alloc, "{s}/pane.got", .{h.dir});
+    defer alloc.free(got);
     const script = try std.fmt.allocPrint(alloc, "#!/bin/sh\necho \"$BOO\" >> {s}\n", .{out});
     defer alloc.free(script);
     try writeHook(&h, "restart", script);
 
-    var client = try PtyClient.spawn(&h, &.{ "new", "hk", "--", "cat" }, 24, 80);
+    // The pane records every byte it receives, raw and unechoed.
+    const pane = try std.fmt.allocPrint(alloc, "stty raw -echo; exec cat > {s}", .{got});
+    defer alloc.free(pane);
+    var client = try PtyClient.spawn(&h, &.{ "new", "hk", "--", "sh", "-c", pane }, 24, 80);
     defer client.deinit();
     try h.waitSessionUp("hk");
 
@@ -3371,9 +3376,76 @@ test "C-a R: one press only arms, a second press runs the hook with BOO set" {
     try client.waitFor("hook 'restart' started");
     try waitFileEquals(alloc, out, "hk\n");
 
-    // The hook never typed into the pane: cat echoed nothing of it.
+    // Nothing reached the pane: its first byte is the marker typed now.
+    try client.send("Z");
+    try waitFileEquals(alloc, got, "Z");
+
     try client.send("\x01d");
     try client.waitFor("detached from hk");
+}
+
+test "C-a R: a hook that cannot be executed is reported as failed, not started" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+    // Executable bit set, but the interpreter does not exist: exec fails.
+    try writeHook(&h, "restart", "#!/nonexistent/interpreter\n");
+
+    var client = try PtyClient.spawn(&h, &.{ "new", "hkx", "--", "cat" }, 24, 80);
+    defer client.deinit();
+    try h.waitSessionUp("hkx");
+    try client.send("\x01R");
+    try client.waitFor("press R again");
+    try client.send("\x01R");
+    try client.waitFor("failed to start");
+    try client.send("\x01d");
+    try client.waitFor("detached from hkx");
+}
+
+test "C-a R: the hook runs with SIGPIPE at its default, not ignored" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+    const out = try std.fmt.allocPrint(alloc, "{s}/status.out", .{h.dir});
+    defer alloc.free(out);
+    // `yes` killed by SIGPIPE reports 141; with SIGPIPE ignored it
+    // gets EPIPE and exits 1.
+    const script = try std.fmt.allocPrint(alloc, "#!/bin/sh\n( yes; echo $? > {s} ) | head -n 1 > /dev/null\n", .{out});
+    defer alloc.free(script);
+    try writeHook(&h, "restart", script);
+
+    var client = try PtyClient.spawn(&h, &.{ "new", "hks", "--", "cat" }, 24, 80);
+    defer client.deinit();
+    try h.waitSessionUp("hks");
+    try client.send("\x01R");
+    try client.waitFor("press R again");
+    try client.send("\x01R");
+    try client.waitFor("started");
+    try waitFileEquals(alloc, out, "141\n");
+    try client.send("\x01d");
+    try client.waitFor("detached from hks");
+}
+
+test "ui: C-a R in boo ui arms the focused session's hook and shows it in the message bar, a second press runs it" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+    const out = try std.fmt.allocPrint(alloc, "{s}/ui.out", .{h.dir});
+    defer alloc.free(out);
+    const script = try std.fmt.allocPrint(alloc, "#!/bin/sh\necho \"$BOO\" >> {s}\n", .{out});
+    defer alloc.free(script);
+    try writeHook(&h, "restart", script);
+
+    try h.startDetached("uih", &.{ "sh", "-c", "sleep 60" });
+    var ui = try PtyClient.spawn(&h, &.{"ui"}, 24, 100);
+    defer ui.deinit();
+    try ui.waitFor("uih");
+    try ui.send("\x01R");
+    try ui.waitFor("press R again within 3s");
+    try std.testing.expectError(error.FileNotFound, std.fs.cwd().access(out, .{}));
+    try ui.send("\x01R");
+    try ui.waitFor("hook 'restart' started");
+    try waitFileEquals(alloc, out, "uih\n");
 }
 
 test "C-a F: a missing hook says so and runs nothing" {
