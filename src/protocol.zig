@@ -36,6 +36,19 @@ pub const MsgType = enum(u8) {
     /// daemon ignores the unknown type, so theme detection simply stays
     /// as it was before this message existed.
     bg_color = 7,
+    /// The capabilities a client wants, as names separated by spaces
+    /// (`cap_pages`), sent before the attach. A daemon that has any of
+    /// them answers with `caps` before anything else the attach brings;
+    /// a daemon from before this message ignores it and never answers,
+    /// so the first other frame tells the client it has none.
+    hello = 8,
+    /// Move the attached client's page of history (`ScrollPayload`).
+    /// Needs `cap_pages`.
+    scroll = 9,
+    /// A mouse event for the application (`MousePayload`), which the
+    /// daemon encodes from the session's own terminal modes. Needs
+    /// `cap_pages`.
+    mouse = 10,
 
     // Daemon to client.
     output = 64,
@@ -48,6 +61,17 @@ pub const MsgType = enum(u8) {
     /// toggles, so clients cannot tell on their own; the ui uses it
     /// to decide what a wheel over the viewport should do.
     screen = 69,
+    /// The answer to `hello`: the capabilities this daemon has among
+    /// those asked for.
+    caps = 70,
+    /// The answer to every `scroll`: "history" when a page is on the
+    /// client's terminal, "live" when the live screen is. It precedes
+    /// the page or the repaint it announces. While a page shows, the
+    /// daemon forwards no live output and answers queries itself.
+    view = 71,
+    /// The application's input modes a plain attach acts on
+    /// (`ModesPayload`), sent when they change.
+    modes = 72,
     _,
 };
 
@@ -113,6 +137,88 @@ pub const RgbPayload = struct {
 
     pub fn isDark(self: RgbPayload) bool {
         return self.luminance() < 128;
+    }
+};
+
+/// The `scroll` delta that asks for the live screen, wherever the page is.
+pub const scroll_to_live: i32 = std.math.maxInt(i32);
+
+/// The capability a plain attach asks for in `hello`, and the daemon
+/// names in `caps` when it has it: paged history and daemon-side mouse
+/// encoding (`scroll`, `mouse`, `view`, `modes`).
+pub const cap_pages = "pages";
+
+/// Whether a `hello` or `caps` payload (capability names separated by
+/// spaces) names `cap`.
+pub fn hasCap(payload: []const u8, cap: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, payload, ' ');
+    while (it.next()) |name| if (std.mem.eql(u8, name, cap)) return true;
+    return false;
+}
+
+/// i32 little endian: rows to move the page, negative up, or
+/// `scroll_to_live`.
+pub const ScrollPayload = struct {
+    pub fn encode(delta: i32) [4]u8 {
+        var buf: [4]u8 = undefined;
+        std.mem.writeInt(i32, &buf, delta, .little);
+        return buf;
+    }
+
+    pub fn decode(payload: []const u8) error{InvalidPayload}!i32 {
+        if (payload.len != 4) return error.InvalidPayload;
+        return std.mem.readInt(i32, payload[0..4], .little);
+    }
+};
+
+/// A mouse report as the client's terminal sent it in SGR form: the raw
+/// button code, the 1-based cell, and press or release. 3x u16 little
+/// endian, then one byte, 1 for a release.
+pub const MousePayload = struct {
+    code: u16,
+    x: u16,
+    y: u16,
+    release: bool,
+
+    pub fn encode(self: MousePayload) [7]u8 {
+        var buf: [7]u8 = undefined;
+        std.mem.writeInt(u16, buf[0..2], self.code, .little);
+        std.mem.writeInt(u16, buf[2..4], self.x, .little);
+        std.mem.writeInt(u16, buf[4..6], self.y, .little);
+        buf[6] = @intFromBool(self.release);
+        return buf;
+    }
+
+    pub fn decode(payload: []const u8) error{InvalidPayload}!MousePayload {
+        if (payload.len != 7) return error.InvalidPayload;
+        return .{
+            .code = std.mem.readInt(u16, payload[0..2], .little),
+            .x = std.mem.readInt(u16, payload[2..4], .little),
+            .y = std.mem.readInt(u16, payload[4..6], .little),
+            .release = payload[6] != 0,
+        };
+    }
+};
+
+/// The application's input modes a plain attach acts on: its mouse
+/// tracking, and whether cursor keys are in application mode (the
+/// arrows a wheel becomes on the alternate screen). Two bytes.
+pub const ModesPayload = struct {
+    mouse: Tracking,
+    cursor_keys: bool,
+
+    pub const Tracking = enum(u8) { none = 0, x10 = 1, normal = 2, button = 3, any = 4 };
+
+    pub fn encode(self: ModesPayload) [2]u8 {
+        return .{ @intFromEnum(self.mouse), @intFromBool(self.cursor_keys) };
+    }
+
+    pub fn decode(payload: []const u8) error{InvalidPayload}!ModesPayload {
+        if (payload.len != 2 or payload[0] > 4) return error.InvalidPayload;
+        return .{
+            .mouse = @enumFromInt(payload[0]),
+            .cursor_keys = payload[1] != 0,
+        };
     }
 };
 
@@ -296,4 +402,23 @@ test "decoder rejects oversized payloads" {
     std.mem.writeInt(u32, header[1..5], max_payload + 1, .little);
     try dec.feed(&header);
     try std.testing.expectError(error.PayloadTooLarge, dec.next());
+}
+
+test "paging payloads roundtrip" {
+    try std.testing.expectEqual(@as(i32, -3), try ScrollPayload.decode(&ScrollPayload.encode(-3)));
+    try std.testing.expectEqual(scroll_to_live, try ScrollPayload.decode(&ScrollPayload.encode(scroll_to_live)));
+    try std.testing.expectError(error.InvalidPayload, ScrollPayload.decode("ab"));
+
+    const m: MousePayload = .{ .code = 64, .x = 300, .y = 2, .release = true };
+    try std.testing.expectEqual(m, try MousePayload.decode(&m.encode()));
+    try std.testing.expectError(error.InvalidPayload, MousePayload.decode("abc"));
+
+    const md: ModesPayload = .{ .mouse = .button, .cursor_keys = true };
+    try std.testing.expectEqual(md, try ModesPayload.decode(&md.encode()));
+    try std.testing.expectError(error.InvalidPayload, ModesPayload.decode(&.{ 9, 0 }));
+
+    try std.testing.expect(hasCap("pages", cap_pages));
+    try std.testing.expect(hasCap("other pages", cap_pages));
+    try std.testing.expect(!hasCap("pagesx", cap_pages));
+    try std.testing.expect(!hasCap("", cap_pages));
 }

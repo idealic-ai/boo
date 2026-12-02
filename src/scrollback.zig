@@ -2,34 +2,39 @@
 //!
 //! The attached client renders in the outer terminal's own alternate
 //! screen, which has no scrollback, and a terminal turns the mouse wheel
-//! there into arrow keys. This module gives the client what `boo ui`
-//! already has: a local libghostty terminal that mirrors the session
-//! (seeded with the daemon's history replay, then fed every output
-//! frame), a wheel and Shift+PgUp/PgDn that page that history, and a
-//! return to the live screen on wheel-down at the bottom, Esc, or any
-//! typing.
+//! there into arrow keys. The session's daemon already keeps the whole
+//! terminal, history included, so the client keeps none: a wheel or
+//! Shift+PgUp/PgDn asks the daemon for a page of history (a `scroll`
+//! message), and the daemon answers with the page, painted ready for the
+//! terminal. While a page is showing the daemon holds the live output
+//! back and answers the application's queries itself, as it does for a
+//! detached session; wheel-down to the bottom, Esc or any typing asks for
+//! the live screen again, which the daemon repaints from its terminal.
 //!
-//! While the view is at the bottom the output still passes through to
-//! the terminal byte for byte, so a plain attach looks and costs what it
-//! did. Only when the user scrolls back does the client stop writing
-//! output (it keeps feeding the mirror) and paint the history viewport
-//! itself; leaving repaints the live screen from the mirror.
+//! While the view is live the output passes through to the terminal byte
+//! for byte, so a plain attach looks and costs what it did.
 //!
 //! Receiving the wheel needs mouse reporting on the outer terminal, so
 //! the client owns it: the application's own mouse mode toggles are
-//! stripped from the passthrough, and mouse events are encoded for the
-//! application, per the mode the mirror tracked, exactly as `boo ui`
-//! does. Plain drag-selection in the outer terminal therefore needs the
-//! terminal's bypass modifier (Shift in most terminals); setting
-//! BOO_ATTACH_SCROLLBACK=0 restores the old behavior.
+//! stripped from the passthrough, the daemon reports the application's
+//! tracking mode in `modes` messages, and a mouse event meant for the
+//! application goes to the daemon, which encodes it from the session's
+//! own terminal, exactly as `boo ui` does. Plain drag-selection in the
+//! outer terminal therefore needs the terminal's bypass modifier (Shift
+//! in most terminals); setting BOO_ATTACH_SCROLLBACK=0 restores the old
+//! behavior.
+//!
+//! A daemon from before paging ignores the `hello` that asks for it, so
+//! against one the client falls back to the plain passthrough with no
+//! scrollback, and says so after the detach (see client.zig).
 
 const std = @import("std");
-const vt = @import("ghostty-vt");
 
 const altscreen = @import("altscreen.zig");
+const protocol = @import("protocol.zig");
 const ui = @import("ui.zig");
-const window = @import("window.zig");
-const vtlinks = @import("vtlinks.zig");
+
+pub const Mouse = ui.Mouse;
 
 /// Rows per wheel tick, the same as `boo ui`.
 pub const wheel_lines = 3;
@@ -40,24 +45,10 @@ pub const flush_ms = 50;
 
 /// The least mouse tracking that delivers the wheel: button press and
 /// release (1000, no motion) in SGR encoding (1006). The client turns it
-/// on at attach; the final restore sequence turns it off again. When the
-/// application asks for a mode of its own, the client mirrors that mode
-/// instead (see `Mirror.syncMouse`).
+/// on once the daemon has said it pages history; the final restore
+/// sequence turns it off again. When the application asks for a mode of
+/// its own, the client mirrors that mode instead (see `View.modes`).
 pub const mouse_on_sequence = "\x1b[?1000h\x1b[?1006h";
-
-/// Default size of the mirror's history, in rows. BOO_ATTACH_SCROLLBACK
-/// _LINES overrides it. libghostty bounds scrollback in bytes, so the row
-/// count is approximate: it is converted at 16 bytes per cell, which
-/// leaves room for the styles and graphemes of ordinary output.
-pub const default_lines = 3000;
-
-fn historyBytes(cols: u16) usize {
-    var lines: usize = default_lines;
-    if (std.posix.getenv("BOO_ATTACH_SCROLLBACK_LINES")) |v| {
-        lines = std.fmt.parseInt(usize, v, 10) catch default_lines;
-    }
-    return lines * @as(usize, @max(cols, 1)) * 16;
-}
 
 /// Whether an application's own mouse reporting also takes the wheel on
 /// the primary screen. Off unless BOO_ATTACH_WHEEL=app.
@@ -212,156 +203,78 @@ pub const Input = struct {
     }
 };
 
-// -- The mirror -------------------------------------------------------------
+// -- The view ----------------------------------------------------------------
 
-/// A local copy of the session's terminal and the policy that decides
-/// what each input and output frame does. The caller supplies a handler
-/// with `paint(bytes)` (write to the outer terminal) and
-/// `sendInput(bytes)` (send to the session).
-pub const Mirror = struct {
-    alloc: std.mem.Allocator,
-    term: vt.Terminal,
-    stream: Stream,
+/// What the client knows of the session, which is only what the daemon
+/// tells it, and the policy that decides what each input and output
+/// frame does. The caller supplies a handler with `paint(bytes)` (write
+/// to the outer terminal), `sendInput(bytes)` (send to the session),
+/// `scroll(delta)` (ask the daemon for a page) and `mouse(event)` (hand
+/// a mouse event to the application).
+pub const View = struct {
+    /// Rows of the outer terminal; a Shift+PgUp pages one less.
+    rows: u16,
     /// The application is on the alternate screen, per the daemon's
     /// `.screen` messages (the passthrough strips the toggles).
     app_alt: bool = false,
-    /// The daemon's attach replay (history, then a repaint ending in a
-    /// `.screen` message) is still arriving. Nothing is painted until it
-    /// ends, so history never flashes onto the terminal.
-    seeding: bool = true,
-    mouse_pressed: bool = false,
-    mouse_last_cell: ?vt.Coordinate = null,
+    /// The application's mouse tracking and cursor-keys mode, per the
+    /// daemon's `.modes` messages.
+    app_mouse: protocol.ModesPayload.Tracking = .none,
+    cursor_keys: bool = false,
+    /// A page of history is on the terminal, or one has been asked for.
+    /// Set when a page is asked for, so a key typed before the answer
+    /// still returns to live; the daemon's `.view` reply settles it.
+    scrolled: bool = false,
     /// Removes the application's mouse-mode toggles from what reaches
     /// the outer terminal, whose mouse reporting the client owns.
     out_filter: altscreen.Filter = .{ .strip = .mouse },
-    /// Replies to the application's terminal queries that arrived while
-    /// the outer terminal could not see them (see `answering`), waiting
-    /// to be sent to the session.
-    replies: std.ArrayList(u8) = .empty,
     /// The tracking mode (1000, 1002 or 1003) currently set on the outer
     /// terminal.
     outer_mouse: u16 = 1000,
 
-    pub const Stream = vt.TerminalStream;
+    // -- From the daemon --
 
-    /// Heap-allocated and pinned: the stream handler keeps a pointer to
-    /// `term`.
-    pub fn create(alloc: std.mem.Allocator, rows: u16, cols: u16) !*Mirror {
-        const self = try alloc.create(Mirror);
-        errdefer alloc.destroy(self);
-        self.* = .{
-            .alloc = alloc,
-            .term = undefined,
-            .stream = undefined,
-        };
-        self.term = try vt.Terminal.init(alloc, .{
-            .cols = @max(cols, 1),
-            .rows = @max(rows, 1),
-            .max_scrollback = historyBytes(cols),
-        });
-        errdefer self.term.deinit(alloc);
-
-        var handler: Stream.Handler = .init(&self.term);
-        // While the output passes through, the outer terminal answers the
-        // application's queries and a second answer from here would be a
-        // duplicate, so replies are written only while the output is held
-        // back (see `answering`).
-        handler.effects = .{
-            .write_pty = effectWritePty,
-            .bell = null,
-            .color_scheme = null,
-            .device_attributes = effectDeviceAttributes,
-            .enquiry = null,
-            .size = effectSize,
-            .title_changed = null,
-            .pwd_changed = null,
-            .xtversion = effectXtversion,
-        };
-        self.stream = .initAlloc(alloc, handler);
-        return self;
-    }
-
-    pub fn destroy(self: *Mirror) void {
-        self.replies.deinit(self.alloc);
-        self.stream.deinit();
-        self.term.deinit(self.alloc);
-        self.alloc.destroy(self);
-    }
-
-    fn fromHandler(handler: *Stream.Handler) *Mirror {
-        const stream: *Stream = @alignCast(@fieldParentPtr("handler", handler));
-        return @alignCast(@fieldParentPtr("stream", stream));
-    }
-
-    /// Whether the outer terminal is not seeing the output right now, so
-    /// nobody else would answer a query in it: the attach replay is
-    /// arriving, or the view is scrolled back.
-    fn answering(self: *const Mirror) bool {
-        return self.seeding or self.scrolled();
-    }
-
-    fn effectWritePty(handler: *Stream.Handler, data: [:0]const u8) void {
-        const self = fromHandler(handler);
-        if (!self.answering()) return;
-        self.replies.appendSlice(self.alloc, data) catch {};
-    }
-
-    // The device attributes response type is not re-exported by the
-    // ghostty-vt root, so derive it from the effects callback signature.
-    const DeviceAttributes = blk: {
-        const Effects = Stream.Handler.Effects;
-        const field = std.meta.fieldInfo(Effects, .device_attributes);
-        const Fn = @typeInfo(field.type).optional.child;
-        break :blk @typeInfo(@typeInfo(Fn).pointer.child).@"fn".return_type.?;
-    };
-
-    fn effectDeviceAttributes(handler: *Stream.Handler) DeviceAttributes {
-        _ = handler;
-        return .{};
-    }
-
-    fn effectSize(handler: *Stream.Handler) ?vt.size_report.Size {
-        const self = fromHandler(handler);
-        return .{
-            .rows = self.term.rows,
-            .columns = self.term.cols,
-            .cell_width = ui.cell_px_w,
-            .cell_height = ui.cell_px_h,
-        };
-    }
-
-    fn effectXtversion(handler: *Stream.Handler) []const u8 {
-        _ = handler;
-        return "boo " ++ @import("main.zig").version;
-    }
-
-    pub fn scrolled(self: *const Mirror) bool {
-        return !self.term.screens.active.viewportIsBottom();
-    }
-
-    // -- Output from the daemon --
-
-    /// An `output` frame. Always fed to the mirror; reaches the terminal
-    /// only while the live screen is showing.
-    pub fn output(self: *Mirror, bytes: []const u8, handler: anytype) !void {
-        self.stream.nextSlice(bytes);
-        if (self.replies.items.len > 0) {
-            defer self.replies.clearRetainingCapacity();
-            try handler.sendInput(self.replies.items);
+    /// An `output` frame: the live stream, a page of history or a
+    /// repaint. All of it goes to the terminal, minus mouse toggles.
+    pub fn output(self: *View, bytes: []const u8, handler: anytype) !void {
+        var buf: [4096]u8 = undefined;
+        var i: usize = 0;
+        // The filter only removes bytes, so a chunk never outgrows its
+        // input; a fixed buffer per chunk keeps this allocation free.
+        while (i < bytes.len) {
+            const end = @min(i + buf.len, bytes.len);
+            var w = std.Io.Writer.fixed(&buf);
+            _ = try self.out_filter.feed(bytes[i..end], &w);
+            if (w.buffered().len > 0) try handler.paint(w.buffered());
+            i = end;
         }
-        if (!self.seeding) try self.syncMouse(handler);
-        if (self.seeding or self.scrolled()) return;
-        try self.paintFiltered(bytes, handler);
     }
 
-    /// Keep the outer terminal's tracking at the least that serves: 1000
-    /// (wheel and clicks, no motion) unless the application asked for
-    /// button-motion (1002) or any-motion (1003), which are then mirrored
-    /// exactly, so no motion floods the terminal's input unless the
-    /// application wants it. Sent directly, not through the output
-    /// filter, which strips the application's own toggles.
-    fn syncMouse(self: *Mirror, handler: anytype) !void {
-        const want: u16 = switch (self.term.flags.mouse_event) {
+    /// A `.screen` message: which screen the application is on.
+    pub fn screen(self: *View, payload: []const u8) void {
+        self.app_alt = std.mem.eql(u8, payload, "alt");
+    }
+
+    /// A `.view` message: the daemon's answer to a `scroll`. It precedes
+    /// the page or the repaint, which replaces whatever the passthrough
+    /// left half-parsed in the filter.
+    pub fn view(self: *View, payload: []const u8) void {
+        self.scrolled = std.mem.eql(u8, payload, "history");
+        self.out_filter.reset();
+    }
+
+    /// A `.modes` message. Keeps the outer terminal's tracking at the
+    /// least that serves: 1000 (wheel and clicks, no motion) unless the
+    /// application asked for button-motion (1002) or any-motion (1003),
+    /// which are then mirrored exactly, so no motion floods the
+    /// terminal's input unless the application wants it. Sent directly,
+    /// not through the output filter, which strips the application's own
+    /// toggles.
+    pub fn modes(self: *View, payload: []const u8, handler: anytype) !void {
+        const m = protocol.ModesPayload.decode(payload) catch return;
+        self.app_mouse = m.mouse;
+        self.cursor_keys = m.cursor_keys;
+        const want: u16 = switch (m.mouse) {
             .none, .x10, .normal => 1000,
             .button => 1002,
             .any => 1003,
@@ -373,48 +286,16 @@ pub const Mirror = struct {
         try handler.paint(seq);
     }
 
-    /// A `.screen` message: which screen the application is on. It also
-    /// ends the attach replay, and follows every repaint the daemon
-    /// sends on a screen change.
-    pub fn screen(self: *Mirror, payload: []const u8, handler: anytype) !void {
-        self.app_alt = std.mem.eql(u8, payload, "alt");
-        if (self.seeding) {
-            self.seeding = false;
-            try self.syncMouse(handler);
-            return self.paintLive(handler);
-        }
-        // The repaint that preceded this message went to the mirror
-        // only while scrolled; show the live screen again.
-        if (self.scrolled()) {
-            self.term.scrollViewport(.{ .bottom = {} });
-            try self.paintLive(handler);
-        }
+    /// The outer terminal was resized. A page cut for the old size is
+    /// stale, so return to live; the daemon repaints at the new size.
+    pub fn resize(self: *View, rows: u16, handler: anytype) !void {
+        self.rows = rows;
+        try self.leave(handler);
     }
 
-    /// The outer terminal was resized.
-    pub fn resize(self: *Mirror, rows: u16, cols: u16, handler: anytype) !void {
-        const was = self.scrolled();
-        try self.term.resize(self.alloc, @max(cols, 1), @max(rows, 1));
-        if (was and !self.seeding) {
-            self.term.scrollViewport(.{ .bottom = {} });
-            try self.paintLive(handler);
-        }
-    }
+    // -- From the user --
 
-    // -- Input from the user --
-
-    pub fn input(self: *Mirror, ev: Input.Event, handler: anytype) !void {
-        if (self.seeding) {
-            // Nothing is on screen yet. Typed bytes still reach the
-            // session; scroll and mouse events have nothing to act on.
-            switch (ev) {
-                .forward => |bytes| try handler.sendInput(bytes),
-                .esc => try handler.sendInput("\x1b"),
-                .page => |p| try handler.sendInput(p.seq),
-                .mouse => {},
-            }
-            return;
-        }
+    pub fn input(self: *View, ev: Input.Event, handler: anytype) !void {
         switch (ev) {
             .forward => |bytes| {
                 try self.leave(handler);
@@ -423,7 +304,7 @@ pub const Mirror = struct {
             .esc => {
                 // A lone Esc returns a scrolled view to live output
                 // instead of reaching the application.
-                if (self.scrolled()) return self.leave(handler);
+                if (self.scrolled) return self.leave(handler);
                 try handler.sendInput("\x1b");
             },
             .page => |p| {
@@ -433,14 +314,14 @@ pub const Mirror = struct {
                     try self.leave(handler);
                     return handler.sendInput(p.seq);
                 }
-                const rows: isize = @as(isize, self.term.rows) - 1;
+                const rows: i32 = @max(@as(i32, self.rows) - 1, 1);
                 try self.scrollBy(if (p.dir == .down) rows else -rows, handler);
             },
             .mouse => |m| try self.mouse(m, handler),
         }
     }
 
-    fn mouse(self: *Mirror, m: ui.Mouse, handler: anytype) !void {
+    fn mouse(self: *View, m: ui.Mouse, handler: anytype) !void {
         // An application that asked for mouse reporting gets its
         // events, wheel included, as it does under `boo ui`.
         // The wheel is the exception for an application on the primary
@@ -448,21 +329,9 @@ pub const Mirror = struct {
         // scrollback here, and the application has no scrolling of its
         // own to hand it to. BOO_ATTACH_WHEEL=app turns that off.
         const wheel_is_ours = m.isWheel() and !self.app_alt and !wheelToApp();
-        if (self.term.flags.mouse_event != .none and !wheel_is_ours) {
+        if (self.app_mouse != .none and !wheel_is_ours) {
             try self.leave(handler);
-            if (!m.isWheel() and !m.isMotion()) self.mouse_pressed = !m.release;
-            var buf: [64]u8 = undefined;
-            const encoded = ui.encodeMouse(
-                &buf,
-                &self.term,
-                m,
-                (m.x -| 1),
-                (m.y -| 1),
-                self.mouse_pressed,
-                &self.mouse_last_cell,
-            );
-            if (encoded.len > 0) try handler.sendInput(encoded);
-            return;
+            return handler.mouse(m);
         }
         // Otherwise only the wheel means anything; clicks are dropped
         // so they do not reach an application that never asked.
@@ -471,82 +340,29 @@ pub const Mirror = struct {
         if (self.app_alt) {
             // Like a terminal's alternate-scroll mode: arrows, so a
             // pager scrolls without mouse support.
-            const seq: []const u8 = if (self.term.modes.get(.cursor_keys))
+            const seq: []const u8 = if (self.cursor_keys)
                 (if (down) "\x1bOB" else "\x1bOA")
             else
                 (if (down) "\x1b[B" else "\x1b[A");
             for (0..wheel_lines) |_| try handler.sendInput(seq);
             return;
         }
-        try self.scrollBy(if (down) wheel_lines else -@as(isize, wheel_lines), handler);
+        try self.scrollBy(if (down) wheel_lines else -@as(i32, wheel_lines), handler);
     }
 
-    /// Page the viewport and paint the result: the history view while
-    /// it is scrolled, the live screen once it reaches the bottom.
-    fn scrollBy(self: *Mirror, delta: isize, handler: anytype) !void {
-        const was = self.scrolled();
-        self.term.scrollViewport(.{ .delta = delta });
-        if (self.scrolled()) {
-            try self.paintHistory(handler);
-        } else if (was) {
-            try self.paintLive(handler);
-        }
+    /// Ask the daemon to move the page. Down from live is nothing to
+    /// ask for.
+    fn scrollBy(self: *View, delta: i32, handler: anytype) !void {
+        if (!self.scrolled and delta >= 0) return;
+        if (delta < 0) self.scrolled = true;
+        try handler.scroll(delta);
     }
 
     /// Return to live output, so input lands where the user can see it.
-    fn leave(self: *Mirror, handler: anytype) !void {
-        if (!self.scrolled()) return;
-        self.term.scrollViewport(.{ .bottom = {} });
-        try self.paintLive(handler);
-    }
-
-    // -- Painting --
-
-    fn paintFiltered(self: *Mirror, bytes: []const u8, handler: anytype) !void {
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
-        _ = try self.out_filter.feed(bytes, &out.writer);
-        if (out.writer.buffered().len > 0) try handler.paint(out.writer.buffered());
-    }
-
-    /// Repaint the live screen from the mirror. The repaint replaces
-    /// the passthrough stream, so the filter forgets any held bytes.
-    pub fn paintLive(self: *Mirror, handler: anytype) !void {
-        const title = self.term.getTitle() orelse "";
-        const bytes = try window.repaintTerminal(self.alloc, &self.term, title);
-        defer self.alloc.free(bytes);
-        self.out_filter.reset();
-        try self.paintFiltered(bytes, handler);
-    }
-
-    /// Paint the viewport, scrolled into history, with a hint on the
-    /// bottom row. Cursor hidden: its coordinates belong to the live
-    /// screen, not to the rows on display.
-    pub fn paintHistory(self: *Mirror, handler: anytype) !void {
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
-        // A link the live stream left open must not cover the rows, and
-        // the soft wraps this paints rely on autowrap being on.
-        try out.writer.writeAll("\x1b]8;;\x1b\\\x1b[?7h\x1b[0m\x1b[?25l\x1b[H\x1b[2J");
-
-        const pages = &self.term.screens.active.pages;
-        const tl = pages.pin(.{ .viewport = .{ .x = 0, .y = 0 } });
-        const br = pages.pin(.{ .viewport = .{
-            .x = self.term.cols - 1,
-            .y = self.term.rows - 1,
-        } });
-        if (tl != null and br != null) {
-            var formatter: vt.formatter.TerminalFormatter = .init(&self.term, .{ .emit = .vt });
-            formatter.content = .{ .selection = vt.Selection.init(tl.?, br.?, false) };
-            formatter.extra = .none;
-            try vtlinks.format(self.alloc, formatter, &out.writer);
-        }
-        try out.writer.print(
-            "\x1b[0m\x1b[{d};1H\x1b[7m\x1b[K scrollback  wheel down or esc to return \x1b[0m",
-            .{self.term.rows},
-        );
-        self.out_filter.reset();
-        try handler.paint(out.writer.buffered());
+    fn leave(self: *View, handler: anytype) !void {
+        if (!self.scrolled) return;
+        self.scrolled = false;
+        try handler.scroll(protocol.scroll_to_live);
     }
 };
 
@@ -554,14 +370,19 @@ pub const Mirror = struct {
 
 const testing = std.testing;
 
+/// Records what the view asks of the terminal, the session and the
+/// daemon, in order, as text.
 const Recorder = struct {
     alloc: std.mem.Allocator,
     sent: std.ArrayList(u8) = .empty,
     painted: std.ArrayList(u8) = .empty,
+    /// One entry per request: "S-3", "S+3", "LIVE", "M64,5,5p".
+    asked: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *Recorder) void {
         self.sent.deinit(self.alloc);
         self.painted.deinit(self.alloc);
+        self.asked.deinit(self.alloc);
     }
 
     pub fn sendInput(self: *Recorder, bytes: []const u8) !void {
@@ -572,54 +393,47 @@ const Recorder = struct {
         try self.painted.appendSlice(self.alloc, bytes);
     }
 
+    pub fn scroll(self: *Recorder, delta: i32) !void {
+        if (delta == protocol.scroll_to_live) return self.asked.appendSlice(self.alloc, "LIVE ");
+        try self.asked.writer(self.alloc).print("S{d} ", .{delta});
+    }
+
+    pub fn mouse(self: *Recorder, m: ui.Mouse) !void {
+        try self.asked.writer(self.alloc).print("M{d},{d},{d}{s} ", .{ m.code, m.x, m.y, if (m.release) "r" else "p" });
+    }
+
     fn clear(self: *Recorder) void {
         self.sent.clearRetainingCapacity();
         self.painted.clearRetainingCapacity();
+        self.asked.clearRetainingCapacity();
     }
 };
 
 /// Test-side input pump: parse `bytes` and apply every event.
 const Pump = struct {
-    mirror: *Mirror,
+    view: *View,
     rec: *Recorder,
     parser: Input = .{},
 
     pub fn event(self: *Pump, ev: Input.Event) !void {
-        try self.mirror.input(ev, self.rec);
+        try self.view.input(ev, self.rec);
     }
 
     fn type_(self: *Pump, bytes: []const u8) !void {
         try self.parser.feed(bytes, self);
+    }
+
+    fn esc(self: *Pump) !void {
+        try self.parser.feed("\x1b", self);
+        try self.parser.flushPending(self);
     }
 };
 
 const wheel_up = "\x1b[<64;5;5M";
 const wheel_down = "\x1b[<65;5;5M";
 
-/// A mirror seeded with `lines` numbered lines on a 10x40 screen, past
-/// the replay.
-fn seeded(alloc: std.mem.Allocator, rec: *Recorder, lines: usize) !*Mirror {
-    const m = try Mirror.create(alloc, 10, 40);
-    errdefer m.destroy();
-    for (1..lines + 1) |n| {
-        var buf: [32]u8 = undefined;
-        const line = try std.fmt.bufPrint(&buf, "line {d}\r\n", .{n});
-        try m.output(line, rec);
-    }
-    try m.screen("primary", rec);
-    return m;
-}
-
-fn viewportText(alloc: std.mem.Allocator, m: *Mirror) ![]u8 {
-    const pages = &m.term.screens.active.pages;
-    const tl = pages.pin(.{ .viewport = .{ .x = 0, .y = 0 } }).?;
-    const br = pages.pin(.{ .viewport = .{ .x = m.term.cols - 1, .y = m.term.rows - 1 } }).?;
-    var f: vt.formatter.TerminalFormatter = .init(&m.term, .{ .emit = .plain });
-    f.content = .{ .selection = vt.Selection.init(tl, br, false) };
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.print("{f}", .{f});
-    return alloc.dupe(u8, out.writer.buffered());
+fn modesMsg(mouse: protocol.ModesPayload.Tracking, cursor_keys: bool) [2]u8 {
+    return (protocol.ModesPayload{ .mouse = mouse, .cursor_keys = cursor_keys }).encode();
 }
 
 test "input: mouse, Shift+PgUp and lone Esc are split from plain input" {
@@ -683,374 +497,188 @@ test "input: mouse, Shift+PgUp and lone Esc are split from plain input" {
     try testing.expectEqualStrings("ESC", c.log.items);
 }
 
-test "wheel-up enters history, wheel-down at the bottom leaves it" {
+test "wheel-up asks the daemon for history, wheel-down from the page asks again, down from live asks nothing" {
     var rec: Recorder = .{ .alloc = testing.allocator };
     defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 100);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
+    var v: View = .{ .rows = 10 };
+    var pump: Pump = .{ .view = &v, .rec = &rec };
 
-    try testing.expect(!m.scrolled());
-    rec.clear();
-    try pump.type_(wheel_up);
-    try testing.expect(m.scrolled());
-    // The history view was painted, with the hint, and nothing reached
-    // the application.
-    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "scrollback  wheel down or esc") != null);
-    try testing.expectEqual(@as(usize, 0), rec.sent.items.len);
-    const text = try viewportText(testing.allocator, m);
-    defer testing.allocator.free(text);
-    try testing.expect(std.mem.indexOf(u8, text, "line 100") == null);
-
-    // Three ticks up then three down returns to the bottom exactly.
-    try pump.type_(wheel_up ++ wheel_up);
-    rec.clear();
-    try pump.type_(wheel_down ++ wheel_down);
-    try testing.expect(m.scrolled());
+    // Down from live: nothing to ask for, nothing reaches the application.
     try pump.type_(wheel_down);
-    try testing.expect(!m.scrolled());
-    // Leaving repaints the live screen (a sanitized repaint ending at the
-    // cursor), not the hint.
-    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "line 100") != null);
-    try testing.expectEqual(@as(usize, 0), rec.sent.items.len);
-}
-
-test "while scrolled, output feeds the mirror but is not painted" {
-    var rec: Recorder = .{ .alloc = testing.allocator };
-    defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 100);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
-
-    rec.clear();
-    try m.output("live A\r\n", &rec);
-    try testing.expectEqualStrings("live A\r\n", rec.painted.items);
+    try testing.expectEqualStrings("", rec.asked.items);
 
     try pump.type_(wheel_up);
-    rec.clear();
-    try m.output("live B\r\n", &rec);
-    try testing.expectEqual(@as(usize, 0), rec.painted.items.len);
-
-    // Esc leaves, and the repaint carries the output that arrived.
-    try pump.type_("\x1b");
-    try pump.parser.flushPending(&pump);
-    try testing.expect(!m.scrolled());
-    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "live B") != null);
+    try testing.expect(v.scrolled);
+    try testing.expectEqualStrings("S-3 ", rec.asked.items);
+    v.view("history");
+    try pump.type_(wheel_down);
+    try testing.expectEqualStrings("S-3 S3 ", rec.asked.items);
+    // The daemon says the page reached the bottom.
+    v.view("live");
+    try testing.expect(!v.scrolled);
     try testing.expectEqual(@as(usize, 0), rec.sent.items.len);
 }
 
-test "Esc outside scrollback reaches the application" {
+test "Esc leaves a page, and reaches the application from live" {
     var rec: Recorder = .{ .alloc = testing.allocator };
     defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 100);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
+    var v: View = .{ .rows = 10 };
+    var pump: Pump = .{ .view = &v, .rec = &rec };
 
-    rec.clear();
-    try pump.type_("\x1b");
-    try pump.parser.flushPending(&pump);
+    try pump.esc();
     try testing.expectEqualStrings("\x1b", rec.sent.items);
-    try testing.expectEqual(@as(usize, 0), rec.painted.items.len);
+    try testing.expectEqualStrings("", rec.asked.items);
+
+    rec.clear();
+    try pump.type_(wheel_up);
+    v.view("history");
+    try pump.esc();
+    try testing.expectEqualStrings("S-3 LIVE ", rec.asked.items);
+    try testing.expectEqual(@as(usize, 0), rec.sent.items.len);
+    try testing.expect(!v.scrolled);
 }
 
-test "typing leaves scrollback and the keys reach the application" {
+test "typing leaves the page first, then the keys reach the application" {
     var rec: Recorder = .{ .alloc = testing.allocator };
     defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 100);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
+    var v: View = .{ .rows = 10 };
+    var pump: Pump = .{ .view = &v, .rec = &rec };
 
     try pump.type_(wheel_up);
-    try testing.expect(m.scrolled());
-    rec.clear();
+    // A key typed before the daemon's answer still returns to live.
     try pump.type_("hi");
-    try testing.expect(!m.scrolled());
+    try testing.expectEqualStrings("S-3 LIVE ", rec.asked.items);
     try testing.expectEqualStrings("hi", rec.sent.items);
-    try testing.expect(rec.painted.items.len > 0);
+    try testing.expect(!v.scrolled);
 }
 
 test "plain PgUp, PgDn and arrows reach the application unchanged" {
     var rec: Recorder = .{ .alloc = testing.allocator };
     defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 100);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
+    var v: View = .{ .rows = 10 };
+    var pump: Pump = .{ .view = &v, .rec = &rec };
 
-    rec.clear();
     try pump.type_("\x1b[5~\x1b[6~\x1b[A\x1b[B\x1bOA");
     try testing.expectEqualStrings("\x1b[5~\x1b[6~\x1b[A\x1b[B\x1bOA", rec.sent.items);
-    try testing.expect(!m.scrolled());
+    try testing.expectEqualStrings("", rec.asked.items);
     try testing.expectEqual(@as(usize, 0), rec.painted.items.len);
 }
 
-test "Shift+PgUp and Shift+PgDn page the history" {
+test "Shift+PgUp and Shift+PgDn ask for a page less one row" {
     var rec: Recorder = .{ .alloc = testing.allocator };
     defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 100);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
+    var v: View = .{ .rows = 10 };
+    var pump: Pump = .{ .view = &v, .rec = &rec };
 
-    rec.clear();
-    try pump.type_("\x1b[5;2~");
-    try testing.expect(m.scrolled());
-    try testing.expectEqual(@as(usize, 0), rec.sent.items.len);
-    const top = try viewportText(testing.allocator, m);
-    defer testing.allocator.free(top);
-
-    try pump.type_("\x1b[5;2~");
-    const higher = try viewportText(testing.allocator, m);
-    defer testing.allocator.free(higher);
-    try testing.expect(!std.mem.eql(u8, top, higher));
-
-    // Paging down twice is back at the bottom, live again.
-    try pump.type_("\x1b[6;2~\x1b[6;2~");
-    try testing.expect(!m.scrolled());
+    try pump.type_("\x1b[5;2~\x1b[5;2~\x1b[6;2~");
+    try testing.expectEqualStrings("S-9 S-9 S9 ", rec.asked.items);
     try testing.expectEqual(@as(usize, 0), rec.sent.items.len);
 }
 
-test "an application with mouse reporting on the primary screen: the wheel pages history, clicks reach it" {
+test "an application with mouse reporting on the primary screen: the wheel pages, clicks reach it" {
     var rec: Recorder = .{ .alloc = testing.allocator };
     defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 100);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
+    var v: View = .{ .rows = 10 };
+    var pump: Pump = .{ .view = &v, .rec = &rec };
 
-    // The application turns on button reporting with SGR encoding. The
-    // toggles reach the mirror but never the outer terminal.
+    try v.modes(&modesMsg(.button, false), &rec);
     rec.clear();
-    try m.output("\x1b[?1002h\x1b[?1006h", &rec);
-    try testing.expect(m.term.flags.mouse_event != .none);
-    rec.clear();
-
     try pump.type_(wheel_up);
-    try testing.expect(m.scrolled());
-    try testing.expectEqual(@as(usize, 0), rec.sent.items.len);
-    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "scrollback  wheel down or esc") != null);
+    try testing.expectEqualStrings("S-3 ", rec.asked.items);
+    v.view("history");
 
-    // A click goes through to the application and leaves the history view.
+    // A click goes to the application, through the daemon, after
+    // leaving the page.
     rec.clear();
     try pump.type_("\x1b[<0;2;3M\x1b[<0;2;3m");
-    try testing.expectEqualStrings("\x1b[<0;2;3M\x1b[<0;2;3m", rec.sent.items);
-    try testing.expect(!m.scrolled());
+    try testing.expectEqualStrings("LIVE M0,2,3p M0,2,3r ", rec.asked.items);
+    try testing.expectEqual(@as(usize, 0), rec.sent.items.len);
 }
 
 test "a full-screen application with mouse reporting gets the wheel" {
     var rec: Recorder = .{ .alloc = testing.allocator };
     defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 100);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
+    var v: View = .{ .rows = 10 };
+    var pump: Pump = .{ .view = &v, .rec = &rec };
 
-    rec.clear();
-    try m.screen("alt", &rec);
-    try m.output("\x1b[?1002h\x1b[?1006h", &rec);
+    v.screen("alt");
+    try v.modes(&modesMsg(.button, false), &rec);
     rec.clear();
     try pump.type_(wheel_up);
-    try testing.expect(!m.scrolled());
-    try testing.expectEqualStrings("\x1b[<64;5;5M", rec.sent.items);
-    try testing.expectEqual(@as(usize, 0), rec.painted.items.len);
+    try testing.expectEqualStrings("M64,5,5p ", rec.asked.items);
+    try testing.expect(!v.scrolled);
 }
 
 test "without mouse reporting clicks are dropped, not sent to the application" {
     var rec: Recorder = .{ .alloc = testing.allocator };
     defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 20);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
+    var v: View = .{ .rows = 10 };
+    var pump: Pump = .{ .view = &v, .rec = &rec };
 
-    rec.clear();
     try pump.type_("\x1b[<0;2;3M\x1b[<0;2;3m");
     try testing.expectEqual(@as(usize, 0), rec.sent.items.len);
-    try testing.expectEqual(@as(usize, 0), rec.painted.items.len);
+    try testing.expectEqualStrings("", rec.asked.items);
 }
 
 test "a full-screen application gets arrows for the wheel and Shift+PgUp as typed" {
     var rec: Recorder = .{ .alloc = testing.allocator };
     defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 100);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
+    var v: View = .{ .rows = 10 };
+    var pump: Pump = .{ .view = &v, .rec = &rec };
 
-    try m.screen("alt", &rec);
-    rec.clear();
+    v.screen("alt");
     try pump.type_(wheel_up);
     try testing.expectEqualStrings("\x1b[A\x1b[A\x1b[A", rec.sent.items);
-    try testing.expect(!m.scrolled());
-
     rec.clear();
     try pump.type_(wheel_down);
     try testing.expectEqualStrings("\x1b[B\x1b[B\x1b[B", rec.sent.items);
-
     rec.clear();
     try pump.type_("\x1b[5;2~");
     try testing.expectEqualStrings("\x1b[5;2~", rec.sent.items);
-    try testing.expect(!m.scrolled());
+    try testing.expectEqualStrings("", rec.asked.items);
 
     // Application cursor keys change the arrow encoding.
-    try m.output("\x1b[?1h", &rec);
+    try v.modes(&modesMsg(.none, true), &rec);
     rec.clear();
     try pump.type_(wheel_up);
     try testing.expectEqualStrings("\x1bOA\x1bOA\x1bOA", rec.sent.items);
 }
 
-test "nothing is painted while the attach replay is still arriving" {
-    var rec: Recorder = .{ .alloc = testing.allocator };
-    defer rec.deinit();
-    const m = try Mirror.create(testing.allocator, 10, 40);
-    defer m.destroy();
-
-    try m.output("old 1\r\nold 2\r\n", &rec);
-    try testing.expectEqual(@as(usize, 0), rec.painted.items.len);
-    try m.screen("primary", &rec);
-    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "old 2") != null);
-}
-
-test "queries are answered by the mirror only while the terminal cannot see them" {
-    var rec: Recorder = .{ .alloc = testing.allocator };
-    defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 100);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
-
-    // Live: the outer terminal sees the query and answers it.
-    rec.clear();
-    try m.output("\x1b[c", &rec);
-    try testing.expectEqualStrings("\x1b[c", rec.painted.items);
-    try testing.expectEqual(@as(usize, 0), rec.sent.items.len);
-
-    // Scrolled back: the query is held back, so the mirror answers.
-    try pump.type_(wheel_up);
-    rec.clear();
-    try m.output("\x1b[c", &rec);
-    try testing.expectEqual(@as(usize, 0), rec.painted.items.len);
-    try testing.expect(std.mem.startsWith(u8, rec.sent.items, "\x1b[?"));
-}
-
 test "tracking mode on the outer terminal: 1000 by default, the application's own when it asks" {
     var rec: Recorder = .{ .alloc = testing.allocator };
     defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 20);
-    defer m.destroy();
+    var v: View = .{ .rows = 10 };
 
-    // The client starts with 1000 (mouse_on_sequence) and an application
-    // that asked for nothing leaves it alone.
-    try testing.expectEqual(@as(u16, 1000), m.outer_mouse);
-    rec.clear();
-    try m.output("plain output\r\n", &rec);
-    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "\x1b[?100") == null);
+    try v.modes(&modesMsg(.normal, false), &rec);
+    try testing.expectEqual(@as(usize, 0), rec.painted.items.len);
 
-    // The application asks for button-motion: the outer terminal follows.
-    rec.clear();
-    try m.output("\x1b[?1002h", &rec);
+    try v.modes(&modesMsg(.button, false), &rec);
     try testing.expect(std.mem.endsWith(u8, rec.painted.items, "\x1b[?1002h"));
-    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "\x1b[?1003h") == null);
-
-    // Any-motion.
     rec.clear();
-    try m.output("\x1b[?1003h", &rec);
+    try v.modes(&modesMsg(.any, false), &rec);
     try testing.expect(std.mem.endsWith(u8, rec.painted.items, "\x1b[?1003h"));
-
-    // The application stops: back to 1000, never off (the wheel).
     rec.clear();
-    try m.output("\x1b[?1003l", &rec);
+    try v.modes(&modesMsg(.none, false), &rec);
     try testing.expect(std.mem.endsWith(u8, rec.painted.items, "\x1b[?1000h"));
-    try testing.expectEqual(@as(u16, 1000), m.outer_mouse);
+    try testing.expectEqual(@as(u16, 1000), v.outer_mouse);
 }
 
-test "the live repaint keeps mouse reporting owned by the client" {
+test "output reaches the terminal without the application's mouse toggles" {
     var rec: Recorder = .{ .alloc = testing.allocator };
     defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 100);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
+    var v: View = .{ .rows = 10 };
+    try v.output("a\x1b[?1002h\x1b[?1006hb\x1b[?25l", &rec);
+    try testing.expectEqualStrings("ab\x1b[?25l", rec.painted.items);
+}
 
-    try m.output("\x1b[?1002h\x1b[?1006h", &rec);
+test "a resize leaves the page" {
+    var rec: Recorder = .{ .alloc = testing.allocator };
+    defer rec.deinit();
+    var v: View = .{ .rows = 10 };
+    var pump: Pump = .{ .view = &v, .rec = &rec };
+    try pump.type_(wheel_up);
+    try v.resize(20, &rec);
+    try testing.expectEqualStrings("S-3 LIVE ", rec.asked.items);
     try pump.type_("\x1b[5;2~");
-    rec.clear();
-    try pump.type_("x");
-    // The repaint re-states the application's modes, minus mouse.
-    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "\x1b[?1000") == null);
-    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "\x1b[?1002") == null);
-    try testing.expect(std.mem.indexOf(u8, rec.painted.items, "\x1b[?1006") == null);
-}
-
-test "the history view and the live repaint keep a wrapped link's OSC 8 and soft wraps" {
-    const link = "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/end";
-    var rec: Recorder = .{ .alloc = testing.allocator };
-    defer rec.deinit();
-    const m = try Mirror.create(testing.allocator, 10, 50);
-    defer m.destroy();
-    // The link wraps over two 50-column rows (the hint needs the width too), then enough lines to push
-    // it into history.
-    try m.output("\x1b]8;id=k1;" ++ link ++ "\x1b\\" ++ link ++ "\x1b]8;;\x1b\\ tail\r\n", &rec);
-    for (1..31) |n| {
-        var buf: [32]u8 = undefined;
-        try m.output(try std.fmt.bufPrint(&buf, "line {d}\r\n", .{n}), &rec);
-    }
-    try m.screen("primary", &rec);
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
-
-    const open = "\x1b]8;id=k1;" ++ link ++ "\x1b\\";
-    const close = "\x1b]8;;\x1b\\";
-
-    // Wheel up until the link is on the viewport.
-    var hist: []const u8 = "";
-    for (0..30) |_| {
-        rec.clear();
-        try pump.type_(wheel_up);
-        hist = rec.painted.items;
-        if (std.mem.indexOf(u8, hist, "example.com") != null) break;
-    }
-    // The link's last row enters at the top first; one more tick brings
-    // in the row that wraps into it.
-    rec.clear();
-    try pump.type_(wheel_up);
-    hist = rec.painted.items;
-    const at = std.mem.indexOf(u8, hist, open) orelse return error.TestNoOsc8InHistoryView;
-    const end = std.mem.indexOfPos(u8, hist, at + open.len, close) orelse return error.TestNoOsc8CloseInHistoryView;
-    try testing.expect(std.mem.indexOfAny(u8, hist[at + open.len .. end], "\r\n") == null);
-
-    // The wrap survives: replay the view on a canvas of the same width.
-    var canvas = try vt.Terminal.init(testing.allocator, .{ .cols = 50, .rows = 10 });
-    defer canvas.deinit(testing.allocator);
-    var cs = canvas.vtStream();
-    defer cs.deinit();
-    cs.nextSlice(hist[std.mem.lastIndexOf(u8, hist, "\x1b[H\x1b[2J") orelse 0 ..]);
-    // Some row of the view holds the link and is soft-wrapped into the
-    // next one.
-    var wrapped_linked = false;
-    for (0..9) |y| {
-        const pin = canvas.screens.active.pages.pin(.{ .active = .{ .x = 0, .y = @intCast(y) } }).?;
-        const rac = pin.rowAndCell();
-        if (rac.row.wrap and pin.node.data.lookupHyperlink(rac.cell) != null) wrapped_linked = true;
-    }
-    try testing.expect(wrapped_linked);
-
-    // Back to live: the link has scrolled off the live screen, so
-    // make a fresh link there and repaint.
-    for (0..40) |_| try pump.type_(wheel_down);
-    try testing.expect(!m.scrolled());
-    try m.output("\x1b]8;id=k2;" ++ link ++ "\x1b\\" ++ link ++ "\x1b]8;;\x1b\\ tail\r\n", &rec);
-    try pump.type_(wheel_up);
-    while (m.scrolled()) {
-        rec.clear();
-        try pump.type_(wheel_down);
-    }
-    const live = rec.painted.items;
-    const lopen = "\x1b]8;id=k2;" ++ link ++ "\x1b\\";
-    const lat = std.mem.indexOf(u8, live, lopen) orelse return error.TestNoOsc8InLiveRepaint;
-    const lend = std.mem.indexOfPos(u8, live, lat + lopen.len, close) orelse return error.TestNoOsc8CloseInLiveRepaint;
-    try testing.expect(std.mem.indexOfAny(u8, live[lat + lopen.len .. lend], "\r\n") == null);
-}
-
-test "the history view closes a link the live stream left open and turns autowrap on" {
-    var rec: Recorder = .{ .alloc = testing.allocator };
-    defer rec.deinit();
-    const m = try seeded(testing.allocator, &rec, 100);
-    defer m.destroy();
-    var pump: Pump = .{ .mirror = m, .rec = &rec };
-    rec.clear();
-    try pump.type_(wheel_up);
-    const hist = rec.painted.items;
-    try testing.expect(std.mem.startsWith(u8, hist, "\x1b]8;;\x1b\\\x1b[?7h"));
+    try testing.expectEqualStrings("S-3 LIVE S-19 ", rec.asked.items);
 }

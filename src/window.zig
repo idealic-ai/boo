@@ -332,11 +332,10 @@ pub const Window = struct {
     /// up holding the same scrollback, so a wheel-up pages real history
     /// instead of an empty buffer. Returns null when there is no history.
     ///
-    /// Only clients that keep a local terminal request this (a ui view, or
-    /// a plain attach with scrollback; see scrollback.zig). Neither paints
-    /// it: a plain attach feeds it to its mirror and shows the visible
-    /// screen only, because dumping history onto the user's real terminal
-    /// would scroll the whole buffer past them.
+    /// Only a ui view, which keeps a local terminal, requests this. A
+    /// plain attach never gets it: dumping history onto the user's real
+    /// terminal would scroll the whole buffer past them, so it asks for a
+    /// page at a time instead (`historyPage`).
     pub fn historyReplay(self: *Window, alloc: std.mem.Allocator) !?[]u8 {
         const pages = &self.term.screens.active.pages;
         const br = pages.getBottomRight(.history) orelse return null; // no history
@@ -366,6 +365,45 @@ pub const Window = struct {
 
         const bytes = try alloc.dupe(u8, out.writer.buffered());
         return bytes;
+    }
+    /// Rows of history above the live screen of the active screen, which
+    /// is where a page of history starts counting from.
+    pub fn historyRows(self: *Window) usize {
+        const pages = &self.term.screens.active.pages;
+        const top = pages.getTopLeft(.active);
+        const pt = pages.pointFromPin(.screen, top) orelse return 0;
+        return pt.coord().y;
+    }
+
+    /// VT bytes that paint one page of history on an attached client's
+    /// terminal, which is the window's size: the rows from `top` down,
+    /// with OSC 8 links and soft wraps kept (vtlinks.zig), and a hint
+    /// over the bottom row. The cursor is hidden: its coordinates belong
+    /// to the live screen, not to the rows on display. The repaint that
+    /// returns to live restores it.
+    pub fn historyPage(self: *Window, alloc: std.mem.Allocator, top: vt.Pin) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        // A link the live stream left open must not cover the rows, and
+        // the soft wraps this paints rely on autowrap being on.
+        try out.writer.writeAll("\x1b]8;;\x1b\\\x1b[?7h\x1b[0m\x1b[?25l\x1b[H\x1b[2J");
+
+        const pages = &self.term.screens.active.pages;
+        var tl = top;
+        tl.x = 0;
+        var br = tl.down(self.term.rows - 1) orelse
+            (pages.getBottomRight(.screen) orelse tl);
+        br.x = self.term.cols - 1;
+        var formatter: vt.formatter.TerminalFormatter = .init(&self.term, .{ .emit = .vt });
+        formatter.content = .{ .selection = vt.Selection.init(tl, br, false) };
+        formatter.extra = .none;
+        try vtlinks.format(alloc, formatter, &out.writer);
+
+        try out.writer.print(
+            "\x1b[0m\x1b[{d};1H\x1b[7m\x1b[K scrollback  wheel down or esc to return \x1b[0m",
+            .{self.term.rows},
+        );
+        return alloc.dupe(u8, out.writer.buffered());
     }
 };
 

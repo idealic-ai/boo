@@ -389,7 +389,7 @@ fn attachLoop(alloc: std.mem.Allocator, dir: []const u8, name: []const u8) !void
     const saved_stderr = redirectStderr();
     const result = client.attach(alloc, sock);
     restoreStderr(saved_stderr);
-    const outcome = result catch |err| switch (err) {
+    const attached = result catch |err| switch (err) {
         error.FileNotFound, error.ConnectionRefused => fail(
             exit_no_session,
             "no session named {s}",
@@ -398,7 +398,11 @@ fn attachLoop(alloc: std.mem.Allocator, dir: []const u8, name: []const u8) !void
         error.NotATty => fail(exit_runtime, "attach requires a terminal", .{}),
         else => return err,
     };
-    switch (outcome) {
+    if (attached.old_daemon) std.debug.print(
+        "[boo: session {s} runs a daemon from before paged scrollback, so this attach had none; sessions started by this boo have it]\n",
+        .{name},
+    );
+    switch (attached.outcome) {
         .detached => std.debug.print("[detached from {s}]\n", .{name}),
         .stolen => std.debug.print("[session {s} attached elsewhere]\n", .{name}),
         .ended => std.debug.print("[session {s} ended]\n", .{name}),
