@@ -80,6 +80,14 @@ Bindings follow GNU screen's defaults, including the `C-x` variants
 | `C-a d`, `C-a C-d` | detach                     |
 | `C-a l`, `C-a C-l` | redraw                     |
 | `C-a a`   | send a literal `C-a`                |
+| `C-a R`, `C-a F` | run the `restart` / `fresh` hook script (press twice within 3s) |
+
+`C-a R` and `C-a F` run an executable hook file outside the pane, from
+`$BOO_HOOKS_DIR`, else `$XDG_CONFIG_HOME/boo/hooks`, else
+`~/.config/boo/hooks` (`restart` and `fresh`). The first press arms the
+key and shows it in boo's message bar; a second press of the same key
+within 3 seconds runs the hook, detached, with `BOO=<session>` set. Nothing
+is typed into the pane, so it works when the program in it is hung.
 
 `boo ui` adds additional keybinds for switching, resizing and hiding the sidebar, creating sessions, and killing them.
 

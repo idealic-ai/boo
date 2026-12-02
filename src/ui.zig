@@ -584,6 +584,10 @@ pub const InputParser = struct {
             if (plain and cp >= 0x20 and cp <= 0x7f) {
                 return handler.event(.{ .prefix = @intCast(cp) });
             }
+            // Shift+letter: the capital the hook keys bind.
+            if (mods == 0x1 and cp >= 'a' and cp <= 'z') {
+                return handler.event(.{ .prefix = @intCast(cp - 0x20) });
+            }
             return handler.event(.{
                 .prefix = if (cp <= 0x7f) @as(u8, @intCast(cp)) else '?',
             });
@@ -656,6 +660,9 @@ pub const InputParser = struct {
             }
             if (plain and key.cp >= 0x20 and key.cp <= 0x7f) {
                 return handler.event(.{ .prefix = @intCast(key.cp) });
+            }
+            if (mods == 0x1 and key.cp < 0x80 and std.ascii.isAlphabetic(@intCast(key.cp))) {
+                return handler.event(.{ .prefix = std.ascii.toUpper(@intCast(key.cp)) });
             }
             return handler.event(.{
                 .prefix = if (key.cp <= 0x7f) @as(u8, @intCast(key.cp)) else '?',
@@ -1866,6 +1873,14 @@ const Ui = struct {
                 }
                 self.full_render = true;
                 self.need_render = true;
+            },
+            'R', 'F' => {
+                // Hook keys: the focused session's daemon arms the
+                // key and runs its hook on a second press, and shows
+                // its state in the message bar like C-a l's repaint.
+                if (self.liveView()) |v| {
+                    v.sendInput(&.{ keys.escape_byte, byte }) catch self.markViewLost();
+                }
             },
             'a' => {
                 // Literal C-a: the daemon's own prefix parser turns

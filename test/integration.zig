@@ -36,6 +36,8 @@ const Tio = switch (@import("builtin").os.tag) {
 const Harness = struct {
     alloc: std.mem.Allocator,
     dir: []u8,
+    /// Where this test's hook scripts live (C-a R / C-a F).
+    hooks: []u8,
 
     fn init(alloc: std.mem.Allocator) !Harness {
         var random_bytes: [6]u8 = undefined;
@@ -45,7 +47,10 @@ const Harness = struct {
         const dir = try std.fmt.allocPrint(alloc, "/tmp/bootest-{s}", .{hex});
         errdefer alloc.free(dir);
         try std.fs.cwd().makePath(dir);
-        return .{ .alloc = alloc, .dir = dir };
+        const hooks = try std.fmt.allocPrint(alloc, "{s}/hooks", .{dir});
+        errdefer alloc.free(hooks);
+        try std.fs.cwd().makePath(hooks);
+        return .{ .alloc = alloc, .dir = dir, .hooks = hooks };
     }
 
     fn deinit(self: *Harness) void {
@@ -56,6 +61,7 @@ const Harness = struct {
         } else |_| {}
         std.Thread.sleep(50 * std.time.ns_per_ms);
         std.fs.cwd().deleteTree(self.dir) catch {};
+        self.alloc.free(self.hooks);
         self.alloc.free(self.dir);
     }
 
@@ -83,6 +89,7 @@ const Harness = struct {
         var env = try std.process.getEnvMap(self.alloc);
         defer env.deinit();
         try env.put("BOO_DIR", self.dir);
+        try env.put("BOO_HOOKS_DIR", self.hooks);
 
         return std.process.Child.run(.{
             .allocator = self.alloc,
@@ -354,6 +361,7 @@ const PtyClient = struct {
 
         var env = try std.process.getEnvMap(arena);
         try env.put("BOO_DIR", harness.dir);
+        try env.put("BOO_HOOKS_DIR", harness.hooks);
         for (env_extra) |pair| try env.put(pair[0], pair[1]);
         const envp = try std.process.createEnvironFromMap(arena, &env, .{});
 
@@ -3327,4 +3335,58 @@ test "plain attach: tracking mode mirrors the application's, and an unasked clic
     try b.send("\x01d");
     try b.waitFor("detached from motion");
     _ = try b.waitExit();
+}
+
+/// Install an executable hook script in the test's hooks dir.
+fn writeHook(h: *Harness, name: []const u8, body: []const u8) !void {
+    var dir = try std.fs.cwd().openDir(h.hooks, .{});
+    defer dir.close();
+    const f = try dir.createFile(name, .{ .mode = 0o755 });
+    defer f.close();
+    try f.writeAll(body);
+}
+
+test "C-a R: one press only arms, a second press runs the hook with BOO set" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    const out = try std.fmt.allocPrint(alloc, "{s}/restart.out", .{h.dir});
+    defer alloc.free(out);
+    const script = try std.fmt.allocPrint(alloc, "#!/bin/sh\necho \"$BOO\" >> {s}\n", .{out});
+    defer alloc.free(script);
+    try writeHook(&h, "restart", script);
+
+    var client = try PtyClient.spawn(&h, &.{ "new", "hk", "--", "cat" }, 24, 80);
+    defer client.deinit();
+    try h.waitSessionUp("hk");
+
+    try client.send("\x01R");
+    try client.waitFor("press R again within 3s");
+    // Armed, not run: give a wrongly-fired hook time to show.
+    std.Thread.sleep(300 * std.time.ns_per_ms);
+    try std.testing.expectError(error.FileNotFound, std.fs.cwd().access(out, .{}));
+
+    try client.send("\x01R");
+    try client.waitFor("hook 'restart' started");
+    try waitFileEquals(alloc, out, "hk\n");
+
+    // The hook never typed into the pane: cat echoed nothing of it.
+    try client.send("\x01d");
+    try client.waitFor("detached from hk");
+}
+
+test "C-a F: a missing hook says so and runs nothing" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    var client = try PtyClient.spawn(&h, &.{ "new", "hk2", "--", "cat" }, 24, 80);
+    defer client.deinit();
+    try h.waitSessionUp("hk2");
+
+    try client.send("\x01F");
+    try client.waitFor("no executable hook");
+    try client.send("\x01d");
+    try client.waitFor("detached from hk2");
 }

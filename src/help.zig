@@ -180,6 +180,8 @@ pub const commands = [_]Entry{
         \\  C-a d   quit the UI (sessions keep running)
         \\  C-a l   redraw
         \\  C-a a   send a literal C-a to the application
+        \\  C-a R   run the 'restart' hook (press twice, see 'boo help keys')
+        \\  C-a F   run the 'fresh' hook (press twice, see 'boo help keys')
         \\  C-a Esc cancel the armed prefix
         \\
         \\Pressing C-a alone lists these bindings in the bottom bar.
@@ -342,6 +344,18 @@ pub const topics = [_]Entry{
         \\  C-a d   detach
         \\  C-a l   redraw
         \\  C-a a   send a literal C-a
+        \\  C-a R   run the 'restart' hook script
+        \\  C-a F   run the 'fresh' hook script
+        \\
+        \\Hook keys run an executable file outside the pane and never
+        \\type into it. The first press arms the key and says so in
+        \\the message bar; a second press of the same key within 3
+        \\seconds runs the hook, detached, with BOO=<session> set and
+        \\its output on /dev/null (the hook logs for itself). Hooks
+        \\are read from $BOO_HOOKS_DIR, else
+        \\$XDG_CONFIG_HOME/boo/hooks, else ~/.config/boo/hooks:
+        \\'restart' for C-a R, 'fresh' for C-a F. A key with no
+        \\executable hook says so and does nothing.
         \\
         \\Control variants match GNU screen: C-a C-d detaches and
         \\C-a C-l redraws. Detaching leaves the session running;

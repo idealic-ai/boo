@@ -142,6 +142,8 @@ pub const Daemon = struct {
 
     conns: std.ArrayList(*Conn) = .empty,
     key_parser: keys.Parser = .{},
+    /// The hook key armed by a first press, until a second press.
+    hook_arm: keys.HookArm = .{},
 
     /// Owned replacements for opts.name and opts.socket_path after a
     /// rename; the startup values are borrowed from the caller.
@@ -469,10 +471,53 @@ pub const Daemon = struct {
                 if (byte == 0x04) "detached-eof" else "detached",
             ),
             .redraw => try self.repaintTo(conn),
+            .hook => |key| self.handleHookKey(conn, key),
             .unknown => |byte| if (std.ascii.isPrint(byte))
                 self.message(conn, "unknown key: ^A {c}", .{byte})
             else
                 self.message(conn, "unknown key: ^A ^{c}", .{byte ^ 0x40}),
+        }
+    }
+
+    /// C-a R / C-a F: run a hook script outside the pane. The first
+    /// press arms the key and says so in the message bar; a second
+    /// press of the same key within `keys.hook_arm_ms` runs the hook.
+    /// Nothing here ever writes to the window.
+    fn handleHookKey(self: *Daemon, conn: *Conn, key: u8) void {
+        const name = keys.hookName(key) orelse return;
+        const dir = keys.hooksDir(
+            self.alloc,
+            posix.getenv("BOO_HOOKS_DIR"),
+            posix.getenv("XDG_CONFIG_HOME"),
+            posix.getenv("HOME"),
+        ) catch null orelse {
+            self.message(conn, "^A {c}: no hooks dir (set BOO_HOOKS_DIR or HOME)", .{key});
+            return;
+        };
+        defer self.alloc.free(dir);
+        const path = std.fs.path.join(self.alloc, &.{ dir, name }) catch return;
+        defer self.alloc.free(path);
+
+        // Say so before arming when there is nothing to run.
+        posix.access(path, posix.X_OK) catch {
+            self.hook_arm = .{};
+            self.message(conn, "^A {c}: no executable hook {s}", .{ key, path });
+            return;
+        };
+
+        switch (self.hook_arm.press(key, std.time.milliTimestamp())) {
+            .armed => self.message(
+                conn,
+                "^A {c}: press {c} again within 3s to run hook '{s}' (nothing is typed into the pane)",
+                .{ key, key, name },
+            ),
+            .fire => {
+                spawnHook(self.alloc, path, self.opts.name) catch |err| {
+                    self.message(conn, "^A {c}: hook '{s}' failed to start: {s}", .{ key, name, @errorName(err) });
+                    return;
+                };
+                self.message(conn, "^A {c}: hook '{s}' started", .{ key, name });
+            },
         }
     }
 
@@ -971,6 +1016,42 @@ test "a repaint larger than one frame goes out in frames within the limit" {
     try std.testing.expect(rec.sizes.items.len > 1);
     for (rec.sizes.items) |sz| try std.testing.expect(sz <= protocol.max_payload);
     try std.testing.expectEqualSlices(u8, bytes, rec.all.items);
+}
+
+
+/// Run `path` detached, with BOO=<session> in its environment, stdio on
+/// /dev/null and every inherited descriptor closed: a double fork into
+/// its own session, so the hook outlives this daemon and is never its
+/// child. The first child exits at once and the SIGCHLD handler reaps
+/// it. Everything the children need is prepared before the fork.
+fn spawnHook(alloc: std.mem.Allocator, path: []const u8, session: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const path_z = try arena.dupeZ(u8, path);
+    const argv = try arena.allocSentinel(?[*:0]const u8, 1, null);
+    argv[0] = path_z;
+    var env = try std.process.getEnvMap(arena);
+    try env.put("BOO", session);
+    const envp = try std.process.createEnvironFromMap(arena, &env, .{});
+    const devnull = try posix.openZ("/dev/null", .{ .ACCMODE = .RDWR }, 0);
+    defer posix.close(devnull);
+
+    const pid = try posix.fork();
+    if (pid == 0) {
+        _ = posix.setsid() catch posix.exit(127);
+        const pid2 = posix.fork() catch posix.exit(127);
+        if (pid2 != 0) posix.exit(0);
+        posix.dup2(devnull, 0) catch posix.exit(127);
+        posix.dup2(devnull, 1) catch posix.exit(127);
+        posix.dup2(devnull, 2) catch posix.exit(127);
+        var fd: c_int = 3;
+        while (fd < 256) : (fd += 1) _ = std.c.close(fd);
+        const err = posix.execveZ(path_z, argv, envp);
+        _ = err catch {};
+        posix.exit(127);
+    }
 }
 
 test "Conn.send queues output without blocking and flushes in order" {
