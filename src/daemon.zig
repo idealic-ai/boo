@@ -516,7 +516,7 @@ pub const Daemon = struct {
                     self.message(conn, "^A {c}: hook '{s}' failed to start: {s}", .{ key, name, @errorName(err) });
                     return;
                 };
-                self.message(conn, "^A {c}: hook '{s}' started", .{ key, name });
+                self.message(conn, "^A {c}: hook '{s}' started (its output: its own log)", .{ key, name });
             },
         }
     }
@@ -976,20 +976,52 @@ fn spawnHook(alloc: std.mem.Allocator, path: []const u8, session: []const u8) !v
     const devnull = try posix.openZ("/dev/null", .{ .ACCMODE = .RDWR }, 0);
     defer posix.close(devnull);
 
-    const pid = try posix.fork();
+    // An error pipe, close-on-exec: the hook's process writes its errno
+    // into it when exec fails, and the pipe closes by itself when exec
+    // succeeds, so the read below ends either way.
+    const errpipe = try posix.pipe2(.{ .CLOEXEC = true });
+    defer posix.close(errpipe[0]);
+
+    const pid = posix.fork() catch |err| {
+        posix.close(errpipe[1]);
+        return err;
+    };
     if (pid == 0) {
-        _ = posix.setsid() catch posix.exit(127);
-        const pid2 = posix.fork() catch posix.exit(127);
-        if (pid2 != 0) posix.exit(0);
-        posix.dup2(devnull, 0) catch posix.exit(127);
-        posix.dup2(devnull, 1) catch posix.exit(127);
-        posix.dup2(devnull, 2) catch posix.exit(127);
+        _ = posix.setsid() catch std.c._exit(127);
+        const pid2 = posix.fork() catch std.c._exit(127);
+        if (pid2 != 0) std.c._exit(0);
+        posix.dup2(devnull, 0) catch std.c._exit(127);
+        posix.dup2(devnull, 1) catch std.c._exit(127);
+        posix.dup2(devnull, 2) catch std.c._exit(127);
+        // The daemon ignores SIGPIPE and SIGHUP and ignored dispositions
+        // survive exec: put them back, and unblock everything.
+        const dfl: posix.Sigaction = .{
+            .handler = .{ .handler = posix.SIG.DFL },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        };
+        posix.sigaction(posix.SIG.PIPE, &dfl, null);
+        posix.sigaction(posix.SIG.HUP, &dfl, null);
+        const empty = posix.sigemptyset();
+        posix.sigprocmask(posix.SIG.SETMASK, &empty, null);
         var fd: c_int = 3;
-        while (fd < 256) : (fd += 1) _ = std.c.close(fd);
+        while (fd < 256) : (fd += 1) {
+            if (fd != errpipe[1]) _ = std.c.close(fd);
+        }
         const err = posix.execveZ(path_z, argv, envp);
         _ = err catch {};
-        posix.exit(127);
+        const code: u8 = 1;
+        _ = posix.write(errpipe[1], &[_]u8{code}) catch {};
+        std.c._exit(127);
     }
+    posix.close(errpipe[1]);
+
+    // Wait (bounded) for exec to succeed (EOF) or fail (one byte).
+    var fds = [_]posix.pollfd{.{ .fd = errpipe[0], .events = posix.POLL.IN, .revents = 0 }};
+    _ = posix.poll(&fds, 1000) catch return;
+    var byte: [1]u8 = undefined;
+    const n = posix.read(errpipe[0], &byte) catch return;
+    if (n == 1) return error.ExecFailed;
 }
 
 test "Conn.send queues output without blocking and flushes in order" {
