@@ -114,9 +114,10 @@ pub const commands = [_]Entry{
         \\it and Shift+PgUp/PgDn as typed. Because
         \\the wheel needs mouse reporting, selecting text with the mouse
         \\needs your terminal's bypass modifier (usually Shift).
-        \\BOO_ATTACH_SCROLLBACK_LINES=n sets how many rows of history the
-        \\client keeps (default 3000); BOO_ATTACH_SCROLLBACK=0 turns all
-        \\of this off.
+        \\The pages come from the session's own history.
+        \\BOO_ATTACH_SCROLLBACK=0 turns all of this off; a session
+        \\started by an older boo attaches without it and says so after
+        \\the detach.
         \\
         \\Inside the session, press C-a d to detach. See 'boo help
         \\keys' for all bindings.

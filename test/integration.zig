@@ -3328,3 +3328,179 @@ test "plain attach: tracking mode mirrors the application's, and an unasked clic
     try b.waitFor("detached from motion");
     _ = try b.waitExit();
 }
+
+test "plain attach: libghostty's logs never reach the client's stderr" {
+    // Every distinct OSC 8 link takes hyperlink room in a terminal page;
+    // when a page runs out, libghostty logs "adjusting page capacity" at
+    // info level through std.log, which writes to stderr. During an
+    // attach that stderr is the user's terminal, so the line painted
+    // over the session. The client's stderr goes to a file here so it
+    // can be read back after the detach.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    const script_path = try std.fmt.allocPrint(alloc, "{s}/links.sh", .{h.dir});
+    defer alloc.free(script_path);
+    try std.fs.cwd().writeFile(.{
+        .sub_path = script_path,
+        .data =
+        \\echo LINKS-READY
+        \\read go
+        \\i=0
+        \\while [ $i -lt 60 ]; do
+        \\  printf '\033]8;id=l%d;https://example.com/%d/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\033\\link %d\033]8;;\033\\\n' $i $i $i
+        \\  i=$((i+1))
+        \\done
+        \\echo LINKS-DONE
+        \\exec cat
+        \\
+        ,
+    });
+    try h.startDetached("links", &.{ "sh", script_path });
+    const ready = try h.waitPeekContains("links", "LINKS-READY");
+    alloc.free(ready);
+
+    const err_path = try std.fmt.allocPrint(alloc, "{s}/attach.err", .{h.dir});
+    defer alloc.free(err_path);
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_abs = try std.fs.cwd().realpath(exe_path, &exe_buf);
+    const script = try std.fmt.allocPrint(alloc, "exec '{s}' attach links 2>'{s}'", .{ exe_abs, err_path });
+    defer alloc.free(script);
+    var client = try PtyClient.spawnProgram(&h, "/bin/sh", &.{ "-c", script }, 24, 80, &.{});
+    defer client.deinit();
+    try client.waitFor("LINKS-READY");
+
+    // The links arrive while attached, so every one passes the client.
+    try client.send("go\r");
+    try client.waitFor("LINKS-DONE");
+
+    // The detach notice goes to the file with everything else.
+    try client.send("\x01d");
+    _ = try client.waitExit();
+
+    const err_text = try std.fs.cwd().readFileAlloc(alloc, err_path, 1 << 20);
+    defer alloc.free(err_text);
+    // Only the closing notice, printed after the terminal is restored.
+    try std.testing.expectEqualStrings("[detached from links]\n", err_text);
+}
+
+test "plain attach: links stay links in a page of history" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+    const link = "https://example.com/paged/history/link";
+    try h.startDetached("plinks", &.{
+        "sh", "-c", "printf '\\033]8;id=p1;" ++ link ++ "\\033\\\\LINKED-ROW\\033]8;;\\033\\\\\\n'; seq -f 'HIST-%03g' 1 60; exec cat",
+    });
+    const seeded = try h.waitPeekContains("plinks", "HIST-060");
+    alloc.free(seeded);
+    var client = try PtyClient.spawn(&h, &.{ "attach", "plinks" }, 24, 80);
+    defer client.deinit();
+    try client.waitFor("HIST-060");
+    // The live screen holds no link, so any OSC 8 that arrives now came
+    // with the page.
+    client.clearOutput();
+
+    for (0..30) |_| try client.send("\x1b[<64;40;10M");
+    try waitVisible(alloc, &client, 24, 80, &.{ "LINKED-ROW", "scrollback" }, &.{"HIST-060"});
+    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b]8;id=p1;" ++ link ++ "\x1b\\LINKED-ROW") != null);
+
+    // Rendered, the row's cells carry the link.
+    var term = try vt.Terminal.init(alloc, .{ .cols = 80, .rows = 24 });
+    defer term.deinit(alloc);
+    var stream = term.vtStream();
+    defer stream.deinit();
+    stream.nextSlice(client.output.items);
+    const pin = term.screens.active.pages.pin(.{ .active = .{ .x = 0, .y = 0 } }).?;
+    try std.testing.expect(pin.node.data.lookupHyperlink(pin.rowAndCell().cell) != null);
+
+    try client.send("\x01d");
+    try client.waitFor("detached from plinks");
+    _ = try client.waitExit();
+}
+
+/// A daemon from before paged scrollback, as far as an attach can tell:
+/// it ignores message types it does not know (hello included), paints a
+/// screen on attach, and detaches on C-a d. Records what it was sent.
+const OldDaemon = struct {
+    listen_fd: posix.fd_t,
+    saw_hello: bool = false,
+    saw_paging: bool = false,
+
+    fn run(self: *OldDaemon) void {
+        self.serve() catch {};
+    }
+
+    fn frame(fd: posix.fd_t, t: u8, payload: []const u8) !void {
+        var hdr: [5]u8 = undefined;
+        hdr[0] = t;
+        std.mem.writeInt(u32, hdr[1..5], @intCast(payload.len), .little);
+        _ = try posix.write(fd, &hdr);
+        _ = try posix.write(fd, payload);
+    }
+
+    fn serve(self: *OldDaemon) !void {
+        const fd = try posix.accept(self.listen_fd, null, null, 0);
+        defer posix.close(fd);
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(std.heap.page_allocator);
+        var rd: [4096]u8 = undefined;
+        while (true) {
+            const n = try posix.read(fd, &rd);
+            if (n == 0) return;
+            try buf.appendSlice(std.heap.page_allocator, rd[0..n]);
+            while (buf.items.len >= 5) {
+                const len = std.mem.readInt(u32, buf.items[1..5], .little);
+                if (buf.items.len < 5 + len) break;
+                const t = buf.items[0];
+                const payload = buf.items[5 .. 5 + len];
+                switch (t) {
+                    1 => try frame(fd, 64, "\x1b[H\x1b[2JOLD-DAEMON-SCREEN"), // attach -> output
+                    2 => if (std.mem.indexOf(u8, payload, "\x01d") != null) {
+                        try frame(fd, 65, "detached");
+                        return;
+                    },
+                    8 => self.saw_hello = true,
+                    9, 10 => self.saw_paging = true,
+                    else => {},
+                }
+                buf.replaceRangeAssumeCapacity(0, 5 + len, &.{});
+            }
+        }
+    }
+};
+
+test "plain attach: against a daemon from before paging, the passthrough stays plain and says so" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    const path = try std.fmt.allocPrint(alloc, "{s}/old.sock", .{h.dir});
+    defer alloc.free(path);
+    const lfd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    defer posix.close(lfd);
+    var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = undefined };
+    @memset(&addr.path, 0);
+    @memcpy(addr.path[0..path.len], path);
+    try posix.bind(lfd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    try posix.listen(lfd, 1);
+    var old: OldDaemon = .{ .listen_fd = lfd };
+    const thread = try std.Thread.spawn(.{}, OldDaemon.run, .{&old});
+
+    var client = try PtyClient.spawn(&h, &.{ "attach", "old" }, 24, 80);
+    defer client.deinit();
+    try client.waitFor("OLD-DAEMON-SCREEN");
+    // The wheel is the application's again: no mouse reporting asked of
+    // the terminal, and a wheel report goes out as input, not a request.
+    try client.send("\x1b[<64;7;3M");
+    try client.send("\x01d");
+    try client.waitFor("detached from old");
+    _ = try client.waitExit();
+    thread.join();
+
+    try std.testing.expect(old.saw_hello);
+    try std.testing.expect(!old.saw_paging);
+    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "\x1b[?1000h") == null);
+    try std.testing.expect(std.mem.indexOf(u8, client.output.items, "from before paged scrollback, so this attach had none") != null);
+}

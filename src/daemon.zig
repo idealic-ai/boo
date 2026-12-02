@@ -24,6 +24,8 @@ const reap = @import("reap.zig");
 const windowpkg = @import("window.zig");
 const Window = windowpkg.Window;
 const main = @import("main.zig");
+const ui = @import("ui.zig");
+const vt = @import("ghostty-vt");
 
 const log = std.log.scoped(.daemon);
 
@@ -58,6 +60,22 @@ const Conn = struct {
     /// A ui view (vs a plain attach): gets its scrollback history
     /// replayed on attach so a wheel-up can page it.
     ui: bool = false,
+    /// A plain attach that pages history from here (`hello` named
+    /// `cap_pages`): it gets `view` and `modes` messages, and its
+    /// `scroll` and `mouse` requests are served.
+    pages: bool = false,
+    /// The first row of the page of history on the client's terminal,
+    /// tracked by the primary screen's page list so it stays on the same
+    /// content while output arrives. Null while the client shows the
+    /// live screen. While set, the window's passthrough is off: the
+    /// client sees no live output, and the window answers queries.
+    page_top: ?*vt.Pin = null,
+    /// The application's modes as last sent in `modes`.
+    sent_modes: ?[2]u8 = null,
+    /// Mouse state for encoding the client's events for the
+    /// application (see `ui.encodeMouse`).
+    mouse_pressed: bool = false,
+    mouse_last_cell: ?vt.Coordinate = null,
     /// The connection is finished: its fd is dead or it was dropped.
     /// `sweep` closes the fd and frees it.
     closed: bool = false,
@@ -377,6 +395,23 @@ pub const Daemon = struct {
         switch (msg.type) {
             .ui => conn.ui = true,
 
+            .hello => if (protocol.hasCap(msg.payload, protocol.cap_pages)) {
+                conn.pages = true;
+                conn.send(.caps, protocol.cap_pages);
+            },
+
+            .scroll => {
+                if (!conn.attached or !conn.pages) return;
+                const delta = try protocol.ScrollPayload.decode(msg.payload);
+                try self.scrollConn(conn, delta);
+            },
+
+            .mouse => {
+                if (!conn.attached or !conn.pages) return;
+                const m = try protocol.MousePayload.decode(msg.payload);
+                self.mouseToApp(conn, m);
+            },
+
             .bg_color => {
                 // The client probed its real terminal's background and
                 // reported it; the window uses it to answer OSC 11
@@ -390,6 +425,7 @@ pub const Daemon = struct {
                 // Steal from any previously attached client.
                 for (self.conns.items) |other| {
                     if (other != conn and other.attached) {
+                        self.endPage(other);
                         other.send(.detached, "stolen");
                         other.attached = false;
                         // Let the steal notice drain before closing.
@@ -416,6 +452,9 @@ pub const Daemon = struct {
 
             .input => {
                 if (!conn.attached) return;
+                // Input lands on the live screen; the client leaves its
+                // page before it types, and this makes sure.
+                if (conn.page_top != null) try self.resumeLive(conn);
                 self.last_activity_ms = std.time.milliTimestamp();
                 const Handler = struct {
                     daemon: *Daemon,
@@ -438,6 +477,8 @@ pub const Daemon = struct {
                 if (!conn.attached) return;
                 const size = try protocol.SizePayload.decode(msg.payload);
                 self.resizeWindow(size.rows, size.cols);
+                // A page cut for the old size is stale.
+                if (conn.page_top != null) try self.resumeLive(conn);
             },
 
             .detach_req => {
@@ -468,7 +509,10 @@ pub const Daemon = struct {
                 // user may be holding the byte that EOFs shells.
                 if (byte == 0x04) "detached-eof" else "detached",
             ),
-            .redraw => try self.repaintTo(conn),
+            .redraw => if (conn.page_top != null)
+                try self.resumeLive(conn)
+            else
+                try self.repaintTo(conn),
             .unknown => |byte| if (std.ascii.isPrint(byte))
                 self.message(conn, "unknown key: ^A {c}", .{byte})
             else
@@ -691,6 +735,10 @@ pub const Daemon = struct {
             break :cleaned clean_writer.buffered();
         };
 
+        // A paging client learns the application's input modes as they
+        // change, after the output that changed them.
+        defer if (self.attachedConn()) |c| self.syncModes(c);
+
         const conn = (if (win.passthrough) self.attachedConn() else null) orelse {
             // Not passed through: the window answers queries itself.
             win.feed(cleaned);
@@ -754,6 +802,7 @@ pub const Daemon = struct {
                 ci += 1;
                 continue;
             }
+            self.endPage(c);
             posix.close(c.fd);
             c.deinit();
             self.alloc.destroy(c);
@@ -801,9 +850,119 @@ pub const Daemon = struct {
         return null;
     }
 
+    /// The window passes output through to the attached client unless
+    /// there is none, or it is showing a page of history: then nothing
+    /// sees the output, so the window answers queries itself.
     fn updatePassthrough(self: *Daemon) void {
-        const attached = self.attachedConn() != null;
-        if (self.liveWindow()) |w| w.passthrough = attached;
+        const conn = self.attachedConn();
+        const live = conn != null and conn.?.page_top == null;
+        if (self.liveWindow()) |w| w.passthrough = live;
+    }
+
+    // -- Paging (plain attach scrollback) ---------------------------------
+
+    /// The page list a page of history is cut from. Paging is refused on
+    /// the alternate screen, which has no history, so this is the
+    /// primary screen's.
+    fn primaryPages(win: *Window) ?*vt.PageList {
+        const screen = win.term.screens.get(.primary) orelse return null;
+        return &screen.pages;
+    }
+
+    /// Serve a `scroll`: move the client's page by `delta` rows (up is
+    /// negative) and paint it, or return to live when it reaches the
+    /// bottom or `delta` asks for it. Every request is answered with a
+    /// `view` message, so the client always learns where it is.
+    fn scrollConn(self: *Daemon, conn: *Conn, delta: i32) !void {
+        const win = self.liveWindow() orelse return;
+        if (delta == protocol.scroll_to_live or win.onAltScreen()) {
+            return self.resumeLive(conn);
+        }
+        const pages = primaryPages(win) orelse return self.resumeLive(conn);
+        const history = win.historyRows();
+        const current: usize = if (conn.page_top) |p|
+            (if (pages.pointFromPin(.screen, p.*)) |pt| pt.coord().y else history)
+        else
+            history;
+        const wanted: i64 = @as(i64, @intCast(current)) + delta;
+        if (wanted >= @as(i64, @intCast(history))) return self.resumeLive(conn);
+        const y: usize = @intCast(@max(wanted, 0));
+        const pin = pages.pin(.{ .screen = .{ .x = 0, .y = @intCast(y) } }) orelse
+            return self.resumeLive(conn);
+
+        const bytes = try win.historyPage(self.alloc, pin);
+        defer self.alloc.free(bytes);
+        if (conn.page_top) |p| {
+            p.* = pin;
+        } else {
+            conn.page_top = try pages.trackPin(pin);
+            self.updatePassthrough();
+        }
+        conn.send(.view, "history");
+        sendOutput(conn, bytes);
+    }
+
+    /// Put the live screen back on a client's terminal: stop paging,
+    /// resume the passthrough, and repaint from terminal state as an
+    /// attach does. A client already live just hears "live".
+    fn resumeLive(self: *Daemon, conn: *Conn) !void {
+        const was_paging = conn.page_top != null;
+        self.endPage(conn);
+        conn.send(.view, "live");
+        if (!was_paging) return;
+        self.updatePassthrough();
+        try self.repaintTo(conn);
+    }
+
+    /// Forget a client's page, if it has one. Does not repaint.
+    fn endPage(self: *Daemon, conn: *Conn) void {
+        const p = conn.page_top orelse return;
+        conn.page_top = null;
+        // The window's terminal outlives every connection, dead or not.
+        if (self.win) |w| if (primaryPages(w)) |pages| pages.untrackPin(p);
+    }
+
+    /// Send a paging client the application's input modes if they
+    /// changed since it last heard.
+    fn syncModes(self: *Daemon, conn: *Conn) void {
+        if (!conn.pages or conn.closed or conn.shutdown) return;
+        const win = self.liveWindow() orelse return;
+        const modes: protocol.ModesPayload = .{
+            .mouse = switch (win.term.flags.mouse_event) {
+                .none => .none,
+                .x10 => .x10,
+                .normal => .normal,
+                .button => .button,
+                .any => .any,
+            },
+            .cursor_keys = win.term.modes.get(.cursor_keys),
+        };
+        const enc = modes.encode();
+        if (conn.sent_modes) |prev| if (std.mem.eql(u8, &prev, &enc)) return;
+        conn.sent_modes = enc;
+        conn.send(.modes, &enc);
+    }
+
+    /// Hand a client's mouse event to the application, encoded the way
+    /// the application asked for (`ui.encodeMouse`, as `boo ui` does).
+    /// An application that asked for no mouse reporting gets nothing.
+    fn mouseToApp(self: *Daemon, conn: *Conn, p: protocol.MousePayload) void {
+        const win = self.liveWindow() orelse return;
+        if (conn.page_top != null) self.resumeLive(conn) catch {};
+        const m: ui.Mouse = .{ .code = p.code, .x = p.x, .y = p.y, .release = p.release };
+        if (!m.isWheel() and !m.isMotion()) conn.mouse_pressed = !m.release;
+        var buf: [64]u8 = undefined;
+        const encoded = ui.encodeMouse(
+            &buf,
+            &win.term,
+            m,
+            m.x -| 1,
+            m.y -| 1,
+            conn.mouse_pressed,
+            &conn.mouse_last_cell,
+        );
+        if (encoded.len > 0) win.writeInput(encoded) catch {};
+        self.last_activity_ms = std.time.milliTimestamp();
     }
 
     fn resizeWindow(self: *Daemon, rows: u16, cols: u16) void {
@@ -841,9 +1000,11 @@ pub const Daemon = struct {
         // redraw, alt-screen switches), so this keeps the client's
         // picture of the application's screen current.
         conn.send(.screen, if (win.onAltScreen()) "alt" else "primary");
+        self.syncModes(conn);
     }
 
     fn detachConn(self: *Daemon, conn: *Conn, reason: []const u8) void {
+        self.endPage(conn);
         conn.send(.detached, reason);
         conn.attached = false;
         // Close once the detach notice has drained, not before, so the
@@ -1053,4 +1214,244 @@ test "Conn.send drops a client that exceeds its output cap" {
 
     try std.testing.expect(conn.closed);
     try std.testing.expectEqual(@as(usize, 0), conn.out.items.len);
+}
+
+/// A daemon around a childless window (its PTY is a pipe the test reads)
+/// and one attached paging client (its socket is a pipe the test reads).
+const PagingFixture = struct {
+    alloc: std.mem.Allocator,
+    win: *Window,
+    stream: Window.Stream,
+    daemon: Daemon,
+    conn: *Conn,
+    pty_read: posix.fd_t,
+    client_read: posix.fd_t,
+    decoder: protocol.Decoder,
+
+    fn init(alloc: std.mem.Allocator, rows: u16, cols: u16) !*PagingFixture {
+        const self = try alloc.create(PagingFixture);
+        errdefer alloc.destroy(self);
+        const pty = try posix.pipe2(.{ .NONBLOCK = true });
+        const sock = try posix.pipe2(.{ .NONBLOCK = true });
+        const win = try alloc.create(Window);
+        win.* = .{
+            .alloc = alloc,
+            .pty_fd = pty[1],
+            .child_pid = -1,
+            .command_title = "test",
+            .last_output_ms = 0,
+            .term = try vt.Terminal.init(alloc, .{ .cols = cols, .rows = rows, .max_scrollback = 512 * 1024 }),
+            .stream = undefined,
+            .passthrough = true,
+        };
+        const conn = try alloc.create(Conn);
+        conn.* = .{ .alloc = alloc, .fd = sock[1], .decoder = .init(alloc), .attached = true, .pages = true };
+        self.* = .{
+            .alloc = alloc,
+            .win = win,
+            .stream = win.term.vtStream(),
+            .daemon = .{
+                .alloc = alloc,
+                .opts = .{ .name = "t", .socket_path = "", .listen_fd = -1, .argv = &.{} },
+                .rows = rows,
+                .cols = cols,
+                .win = win,
+            },
+            .conn = conn,
+            .pty_read = pty[0],
+            .client_read = sock[0],
+            .decoder = .init(alloc),
+        };
+        try self.daemon.conns.append(alloc, conn);
+        return self;
+    }
+
+    fn deinit(self: *PagingFixture) void {
+        const alloc = self.alloc;
+        self.daemon.endPage(self.conn);
+        posix.close(self.conn.fd);
+        self.conn.deinit();
+        alloc.destroy(self.conn);
+        self.daemon.conns.deinit(alloc);
+        self.stream.deinit();
+        self.win.term.deinit(alloc);
+        posix.close(self.win.pty_fd);
+        alloc.destroy(self.win);
+        posix.close(self.pty_read);
+        posix.close(self.client_read);
+        self.decoder.deinit();
+        alloc.destroy(self);
+    }
+
+    fn feed(self: *PagingFixture, bytes: []const u8) void {
+        self.stream.nextSlice(bytes);
+    }
+
+    fn ask(self: *PagingFixture, delta: i32) !void {
+        try self.daemon.handleMsg(self.conn, .{ .type = .scroll, .payload = &protocol.ScrollPayload.encode(delta) });
+    }
+
+    /// Everything the client received since the last call, as
+    /// "type:payload" lines for control frames and output concatenated
+    /// into `out`.
+    fn received(self: *PagingFixture, kinds: *std.ArrayList(u8), out: *std.ArrayList(u8)) !void {
+        kinds.clearRetainingCapacity();
+        out.clearRetainingCapacity();
+        var buf: [64 * 1024]u8 = undefined;
+        while (true) {
+            const n = posix.read(self.client_read, &buf) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => return err,
+            };
+            if (n == 0) break;
+            try self.decoder.feed(buf[0..n]);
+        }
+        while (try self.decoder.next()) |msg| switch (msg.type) {
+            .output => try out.appendSlice(self.alloc, msg.payload),
+            .modes => try kinds.appendSlice(self.alloc, "modes "),
+            else => try kinds.writer(self.alloc).print("{s}:{s} ", .{ @tagName(msg.type), msg.payload }),
+        };
+    }
+};
+
+test "paging: a page of history keeps its links, holds the passthrough, and live repaints" {
+    const alloc = std.testing.allocator;
+    const fx = try PagingFixture.init(alloc, 10, 50);
+    defer fx.deinit();
+    var kinds: std.ArrayList(u8) = .empty;
+    defer kinds.deinit(alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+
+    const link = "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/end";
+    fx.feed("FIRST\r\n\x1b]8;id=k1;" ++ link ++ "\x1b\\" ++ link ++ "\x1b]8;;\x1b\\ tail\r\n");
+    for (1..41) |n| {
+        var b: [32]u8 = undefined;
+        fx.feed(try std.fmt.bufPrint(&b, "line {d}\r\n", .{n}));
+    }
+    const pins = fx.win.term.screens.active.pages.countTrackedPins();
+
+    // Past the top clamps to the first row: the page opens with FIRST,
+    // carries the link as OSC 8 (both rows of the wrap inside one link),
+    // and ends with the hint.
+    try fx.ask(-1000);
+    try fx.received(&kinds, &out);
+    try std.testing.expectEqualStrings("view:history ", kinds.items);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "FIRST") != null);
+    const open = "\x1b]8;id=k1;" ++ link ++ "\x1b\\";
+    const at = std.mem.indexOf(u8, out.items, open) orelse return error.TestNoOsc8InPage;
+    const close = std.mem.indexOfPos(u8, out.items, at, "\x1b]8;;\x1b\\") orelse return error.TestNoOsc8Close;
+    try std.testing.expect(std.mem.indexOfAny(u8, out.items[at + open.len .. close], "\r\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, " scrollback  wheel down or esc to return ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "line 40") == null);
+    // Nothing sees live output now, so the window answers queries.
+    try std.testing.expect(!fx.win.passthrough);
+    try std.testing.expectEqual(pins + 1, fx.win.term.screens.active.pages.countTrackedPins());
+
+    // Output keeps arriving; the page stays on the same rows.
+    for (41..61) |n| {
+        var b: [32]u8 = undefined;
+        fx.feed(try std.fmt.bufPrint(&b, "line {d}\r\n", .{n}));
+    }
+    try fx.ask(0);
+    try fx.received(&kinds, &out);
+    try std.testing.expectEqualStrings("view:history ", kinds.items);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "FIRST") != null);
+
+    // Down by a row drops FIRST off the top.
+    try fx.ask(1);
+    try fx.received(&kinds, &out);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "FIRST") == null);
+
+    // Live: a repaint of the visible screen, after the view says so.
+    try fx.ask(protocol.scroll_to_live);
+    try fx.received(&kinds, &out);
+    try std.testing.expect(std.mem.startsWith(u8, kinds.items, "view:live screen:primary "));
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "line 60") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "scrollback") == null);
+    try std.testing.expect(fx.win.passthrough);
+    try std.testing.expectEqual(pins, fx.win.term.screens.active.pages.countTrackedPins());
+
+    // Live already: the answer is just the view, no repaint.
+    try fx.ask(protocol.scroll_to_live);
+    try fx.received(&kinds, &out);
+    try std.testing.expectEqualStrings("view:live ", kinds.items);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+}
+
+test "paging: scrolling down from the page's bottom is live, and the alternate screen never pages" {
+    const alloc = std.testing.allocator;
+    const fx = try PagingFixture.init(alloc, 10, 40);
+    defer fx.deinit();
+    var kinds: std.ArrayList(u8) = .empty;
+    defer kinds.deinit(alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    for (1..31) |n| {
+        var b: [32]u8 = undefined;
+        fx.feed(try std.fmt.bufPrint(&b, "line {d}\r\n", .{n}));
+    }
+    try fx.ask(-3);
+    try fx.ask(3);
+    try fx.received(&kinds, &out);
+    try std.testing.expect(std.mem.startsWith(u8, kinds.items, "view:history view:live "));
+    try std.testing.expect(fx.win.passthrough);
+
+    fx.feed("\x1b[?1049h");
+    try fx.ask(-3);
+    try fx.received(&kinds, &out);
+    try std.testing.expectEqualStrings("view:live ", kinds.items);
+    try std.testing.expect(fx.win.passthrough);
+}
+
+test "paging: typing on a page returns to live before the keys reach the application" {
+    const alloc = std.testing.allocator;
+    const fx = try PagingFixture.init(alloc, 10, 40);
+    defer fx.deinit();
+    var kinds: std.ArrayList(u8) = .empty;
+    defer kinds.deinit(alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    for (1..31) |n| {
+        var b: [32]u8 = undefined;
+        fx.feed(try std.fmt.bufPrint(&b, "line {d}\r\n", .{n}));
+    }
+    try fx.ask(-3);
+    try fx.daemon.handleMsg(fx.conn, .{ .type = .input, .payload = "x" });
+    try fx.received(&kinds, &out);
+    try std.testing.expect(std.mem.startsWith(u8, kinds.items, "view:history view:live "));
+    var b: [16]u8 = undefined;
+    const n = try posix.read(fx.pty_read, &b);
+    try std.testing.expectEqualStrings("x", b[0..n]);
+}
+
+test "paging: mouse events are encoded the way the application asked, and modes follow it" {
+    const alloc = std.testing.allocator;
+    const fx = try PagingFixture.init(alloc, 10, 40);
+    defer fx.deinit();
+    var kinds: std.ArrayList(u8) = .empty;
+    defer kinds.deinit(alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var b: [64]u8 = undefined;
+
+    // No mouse mode: nothing reaches the application.
+    try fx.daemon.handleMsg(fx.conn, .{ .type = .mouse, .payload = &(protocol.MousePayload{ .code = 0, .x = 2, .y = 3, .release = false }).encode() });
+    try std.testing.expectError(error.WouldBlock, posix.read(fx.pty_read, &b));
+
+    // Button tracking in the default X10-style encoding, not the SGR the
+    // client's terminal used.
+    fx.feed("\x1b[?1002h");
+    fx.daemon.syncModes(fx.conn);
+    try fx.received(&kinds, &out);
+    try std.testing.expectEqualStrings("modes ", kinds.items);
+    try std.testing.expectEqual(protocol.ModesPayload.Tracking.button, (try protocol.ModesPayload.decode(&fx.conn.sent_modes.?)).mouse);
+    // Unchanged: nothing more is sent.
+    fx.daemon.syncModes(fx.conn);
+    try fx.received(&kinds, &out);
+    try std.testing.expectEqualStrings("", kinds.items);
+
+    try fx.daemon.handleMsg(fx.conn, .{ .type = .mouse, .payload = &(protocol.MousePayload{ .code = 0, .x = 2, .y = 3, .release = false }).encode() });
+    const n = try posix.read(fx.pty_read, &b);
+    try std.testing.expectEqualStrings("\x1b[M" ++ [_]u8{ 32, 32 + 2, 32 + 3 }, b[0..n]);
 }

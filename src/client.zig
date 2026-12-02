@@ -21,6 +21,15 @@ const restore_sequence = window.reset_state_sequence ++ "\x1b[?1049l";
 
 pub const Outcome = enum { detached, stolen, ended, lost };
 
+/// How an attach ended, and whether it had scrollback.
+pub const Result = struct {
+    outcome: Outcome,
+    /// Scrollback was wanted but the session's daemon predates paging
+    /// (it never answered `hello`), so the attach ran as the plain
+    /// passthrough. The caller says so once the terminal is restored.
+    old_daemon: bool = false,
+};
+
 /// How long to wait for the terminal to answer the startup OSC 11
 /// background probe. Terminals that support it answer within a few
 /// milliseconds; the probe returns as soon as the reply arrives, so this
@@ -50,7 +59,7 @@ pub fn connect(alloc: std.mem.Allocator, socket_path: []const u8) !posix.fd_t {
 
 /// Attach the calling terminal to a session. Blocks until detach or
 /// session end. Stdin/stdout must be the controlling TTY.
-pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
+pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Result {
     const tty: posix.fd_t = 0;
     if (!posix.isatty(tty)) return error.NotATty;
 
@@ -95,17 +104,15 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
     // connection or miss the initial size.
     const ws = ptypkg.getSize(tty) catch ptypkg.makeWinsize(24, 80);
 
-    // Scrollback: a local mirror of the session (see scrollback.zig),
-    // seeded by the history replay the daemon sends a `.ui` connection.
-    // An older daemon ignores the marker and sends no history, so the
-    // mirror just starts at attach. Best effort: without it the attach
-    // is the plain passthrough it always was.
-    var mirror: ?*scrollback.Mirror = null;
+    // Scrollback: ask the daemon to page its history for us (see
+    // scrollback.zig). A daemon that can answers `caps` before anything
+    // the attach brings; one from before paging ignores the `hello`, and
+    // the attach is the plain passthrough it always was.
+    var paging: Paging = .off;
     if (scrollback.enabled()) {
-        mirror = scrollback.Mirror.create(alloc, ws.row, ws.col) catch null;
-        if (mirror != null) protocol.writeMsg(sock, .ui, "") catch {};
+        protocol.writeMsg(sock, .hello, protocol.cap_pages) catch {};
+        paging = .asked;
     }
-    defer if (mirror) |m| m.destroy();
 
     try protocol.writeMsg(sock, .attach, &(protocol.SizePayload{
         .rows = ws.row,
@@ -124,12 +131,10 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
     }
     if (leftover_len > 0) protocol.writeMsg(sock, .input, probe_scratch[0..leftover_len]) catch {};
 
-    // The wheel needs mouse reporting on the real terminal. The client
-    // owns it from here: the session's own mouse modes never reach the
-    // terminal (see scrollback.Mirror.out_filter).
-    if (mirror != null) try protocol.writeAll(1, scrollback.mouse_on_sequence);
-    var sink: Sink = .{ .sock = sock, .mirror = mirror, .alloc = alloc };
+    var view: scrollback.View = .{ .rows = ws.row };
+    var sink: Sink = .{ .sock = sock, .view = &view, .alloc = alloc };
     defer sink.outbox.deinit(alloc);
+    var old_daemon = false;
 
     var decoder: protocol.Decoder = .init(alloc);
     defer decoder.deinit();
@@ -166,7 +171,7 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
                 for (buf[0..n]) |sig| switch (sig) {
                     posix.SIG.WINCH => {
                         const new_ws = ptypkg.getSize(tty) catch continue;
-                        if (mirror) |m| m.resize(new_ws.row, new_ws.col, &sink) catch {};
+                        if (paging == .on) view.resize(new_ws.row, &sink) catch {};
                         protocol.writeMsg(sock, .resize, &(protocol.SizePayload{
                             .rows = new_ws.row,
                             .cols = new_ws.col,
@@ -185,7 +190,7 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
                 // TTY is gone; ask for an orderly detach.
                 stdin_open = false;
                 protocol.writeMsg(sock, .detach_req, "") catch {};
-            } else if (mirror != null) {
+            } else if (paging == .on) {
                 // Wheel, Shift+PgUp/PgDn and Esc are the client's;
                 // everything else is forwarded as typed.
                 sink.parser.feed(buf[0..n], &sink) catch {};
@@ -207,28 +212,47 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
         // Daemon -> terminal output and lifecycle messages.
         if (fds[1].revents != 0) {
             const n = posix.read(sock, &buf) catch 0;
-            if (n == 0) return .lost;
+            if (n == 0) return .{ .outcome = .lost, .old_daemon = old_daemon };
             try decoder.feed(buf[0..n]);
             while (try decoder.next()) |msg| {
+                if (paging == .asked) {
+                    // The daemon's first frame settles it: `caps` comes
+                    // before anything else from a daemon that pages.
+                    if (msg.type == .caps and protocol.hasCap(msg.payload, protocol.cap_pages)) {
+                        paging = .on;
+                        // The wheel needs mouse reporting on the real
+                        // terminal. The client owns it from here: the
+                        // session's own mouse modes never reach the
+                        // terminal (see scrollback.View.out_filter).
+                        try protocol.writeAll(1, scrollback.mouse_on_sequence);
+                        continue;
+                    }
+                    paging = .off;
+                    // An attach that ends before it shows anything says
+                    // nothing about the daemon.
+                    old_daemon = msg.type != .detached and msg.type != .exit;
+                }
                 switch (msg.type) {
-                    .output => if (mirror) |m|
-                        try m.output(msg.payload, &sink)
+                    .output => if (paging == .on)
+                        try view.output(msg.payload, &sink)
                     else
                         try protocol.writeAll(1, msg.payload),
-                    .screen => if (mirror) |m| try m.screen(msg.payload, &sink),
+                    .screen => view.screen(msg.payload),
+                    .view => view.view(msg.payload),
+                    .modes => if (paging == .on) try view.modes(msg.payload, &sink),
                     .detached => {
-                        if (std.mem.eql(u8, msg.payload, "stolen")) return .stolen;
+                        if (std.mem.eql(u8, msg.payload, "stolen")) return .{ .outcome = .stolen, .old_daemon = old_daemon };
                         if (std.mem.eql(u8, msg.payload, "detached-eof")) {
                             eof_guard = true;
                         }
-                        return .detached;
+                        return .{ .outcome = .detached, .old_daemon = old_daemon };
                     },
                     .exit => {
                         // Sessions often end because the user typed
                         // C-d at the session's shell; treat the tail
                         // as EOF-dangerous.
                         eof_guard = true;
-                        return .ended;
+                        return .{ .outcome = .ended, .old_daemon = old_daemon };
                     },
                     else => {},
                 }
@@ -237,11 +261,15 @@ pub fn attach(alloc: std.mem.Allocator, socket_path: []const u8) !Outcome {
     }
 }
 
-/// What the scrollback mirror acts through: the real terminal on one
-/// side, the session's socket on the other.
+/// Where an attach stands on scrollback: not wanted, asked for and not
+/// yet answered, or on.
+const Paging = enum { off, asked, on };
+
+/// What the scrollback view acts through: the real terminal on one side,
+/// the session's socket on the other.
 const Sink = struct {
     sock: posix.fd_t,
-    mirror: ?*scrollback.Mirror,
+    view: *scrollback.View,
     parser: scrollback.Input = .{},
     /// Input produced while one read is parsed. It goes out as a single
     /// message, so a sequence the parser held and then replayed reaches
@@ -262,6 +290,25 @@ const Sink = struct {
         };
     }
 
+    /// Ask the daemon to move the page of history. Input gathered so far
+    /// goes first, so the session sees everything in the order typed.
+    pub fn scroll(self: *Sink, delta: i32) !void {
+        self.flush();
+        protocol.writeMsg(self.sock, .scroll, &protocol.ScrollPayload.encode(delta)) catch {
+            self.failed = true;
+        };
+    }
+
+    /// Hand a mouse event to the application, through the daemon, which
+    /// encodes it the way the application asked for.
+    pub fn mouse(self: *Sink, m: scrollback.Mouse) !void {
+        self.flush();
+        const payload: protocol.MousePayload = .{ .code = m.code, .x = m.x, .y = m.y, .release = m.release };
+        protocol.writeMsg(self.sock, .mouse, &payload.encode()) catch {
+            self.failed = true;
+        };
+    }
+
     /// Send what `sendInput` gathered.
     fn flush(self: *Sink) void {
         defer self.outbox.clearRetainingCapacity();
@@ -273,8 +320,7 @@ const Sink = struct {
 
     /// Input parser callback.
     pub fn event(self: *Sink, ev: scrollback.Input.Event) !void {
-        const m = self.mirror orelse return;
-        try m.input(ev, self);
+        try self.view.input(ev, self);
     }
 };
 

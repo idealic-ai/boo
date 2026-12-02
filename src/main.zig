@@ -382,7 +382,14 @@ fn cmdAttach(alloc: std.mem.Allocator, args: []const [:0]const u8) !void {
 fn attachLoop(alloc: std.mem.Allocator, dir: []const u8, name: []const u8) !void {
     const sock = try paths.socketPath(alloc, dir, name);
     defer alloc.free(sock);
-    const outcome = client.attach(alloc, sock) catch |err| switch (err) {
+    // The attached terminal is stderr too: any std.log line written while
+    // the session owns the screen (libghostty logs at info level, for
+    // one) would paint over it. Send it to BOO_LOG or /dev/null for the
+    // attach, as boo ui does, and restore it for the closing notice.
+    const saved_stderr = redirectStderr();
+    const result = client.attach(alloc, sock);
+    restoreStderr(saved_stderr);
+    const attached = result catch |err| switch (err) {
         error.FileNotFound, error.ConnectionRefused => fail(
             exit_no_session,
             "no session named {s}",
@@ -391,7 +398,11 @@ fn attachLoop(alloc: std.mem.Allocator, dir: []const u8, name: []const u8) !void
         error.NotATty => fail(exit_runtime, "attach requires a terminal", .{}),
         else => return err,
     };
-    switch (outcome) {
+    if (attached.old_daemon) std.debug.print(
+        "[boo: session {s} runs a daemon from before paged scrollback, so this attach had none; sessions started by this boo have it]\n",
+        .{name},
+    );
+    switch (attached.outcome) {
         .detached => std.debug.print("[detached from {s}]\n", .{name}),
         .stolen => std.debug.print("[session {s} attached elsewhere]\n", .{name}),
         .ended => std.debug.print("[session {s} ended]\n", .{name}),
