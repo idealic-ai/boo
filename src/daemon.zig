@@ -142,7 +142,11 @@ pub const Daemon = struct {
 
     conns: std.ArrayList(*Conn) = .empty,
     key_parser: keys.Parser = .{},
-    last_rebind_check_ms: i64 = 0,
+    next_rebind_check_ms: i64 = 0,
+    last_refuse_note_ms: i64 = 0,
+    refused_unreported: usize = 0,
+    bound_ino: u64 = 0,
+    rebind_failed: bool = false,
 
     /// Owned replacements for opts.name and opts.socket_path after a
     /// rename; the startup values are borrowed from the caller.
@@ -230,27 +234,46 @@ pub const Daemon = struct {
         posix.close(self.opts.listen_fd);
         self.opts.listen_fd = -1;
         std.fs.cwd().deleteFile(self.opts.socket_path) catch {};
-        paths.removeLock(self.opts.socket_path);
     }
 
     /// Something (another process's idea of "stale", a tmp cleaner)
-    /// removed the socket file while this daemon lives: bind a fresh
-    /// socket at the same path so the session is reachable again.
+    /// removed or replaced the socket file while this daemon lives: bind
+    /// a fresh socket at the same path so the session is reachable again.
+    /// This daemon holds the session's lock, so the name is its own and
+    /// whatever sits at the path is not a live owner. Checked once a
+    /// second by identity (inode), not mere existence; after a failure it
+    /// backs off to once every 30 s and logs once.
     fn rebindIfMissing(self: *Daemon) void {
         if (self.opts.listen_fd < 0) return;
         const now = std.time.milliTimestamp();
-        if (now - self.last_rebind_check_ms < 1000) return;
-        self.last_rebind_check_ms = now;
-        std.fs.cwd().access(self.opts.socket_path, .{}) catch |err| {
+        if (now < self.next_rebind_check_ms) return;
+        self.next_rebind_check_ms = now + 1000;
+        const st = std.fs.cwd().statFile(self.opts.socket_path) catch |err| {
             if (err != error.FileNotFound) return;
-            const fd = paths.bindUnix(self.opts.socket_path) catch |e| {
-                log.warn("rebind of {s} failed: {}", .{ self.opts.socket_path, e });
-                return;
-            };
-            posix.close(self.opts.listen_fd);
-            self.opts.listen_fd = fd;
-            log.warn("socket {s} was removed; bound again", .{self.opts.socket_path});
+            return self.rebind(now);
         };
+        if (self.bound_ino == 0) {
+            // First look: whatever is there now is what startup bound.
+            self.bound_ino = st.inode;
+            return;
+        }
+        if (st.inode != self.bound_ino) self.rebind(now);
+    }
+
+    fn rebind(self: *Daemon, now: i64) void {
+        // Clear whatever replaced the socket; the lock says it is not a daemon.
+        std.fs.cwd().deleteFile(self.opts.socket_path) catch {};
+        const fd = paths.bindUnix(self.opts.socket_path) catch |e| {
+            if (!self.rebind_failed) log.warn("rebind of {s} failed: {}", .{ self.opts.socket_path, e });
+            self.rebind_failed = true;
+            self.next_rebind_check_ms = now + 30_000;
+            return;
+        };
+        posix.close(self.opts.listen_fd);
+        self.opts.listen_fd = fd;
+        self.rebind_failed = false;
+        self.bound_ino = (std.fs.cwd().statFile(self.opts.socket_path) catch return).inode;
+        log.warn("socket {s} was removed or replaced; bound again", .{self.opts.socket_path});
     }
 
     fn loop(self: *Daemon) !void {
@@ -495,7 +518,18 @@ pub const Daemon = struct {
         if (!conn.attached) return;
         switch (cmd) {
             .forward => |bytes| if (self.liveWindow()) |w| {
-                w.writeInput(bytes) catch {};
+                const refused = w.queueInput(bytes) catch 0;
+                if (refused > 0) {
+                    // One notice a second, with the bytes refused since the last.
+                    self.refused_unreported += refused;
+                    const now = std.time.milliTimestamp();
+                    if (now - self.last_refuse_note_ms >= 1000) {
+                        log.warn("input queue full: {d} bytes not sent", .{self.refused_unreported});
+                        self.message(conn, "pane is not reading input - {d} bytes not sent", .{self.refused_unreported});
+                        self.refused_unreported = 0;
+                        self.last_refuse_note_ms = now;
+                    }
+                }
             },
             .detach => |byte| self.detachConn(
                 conn,
@@ -673,13 +707,21 @@ pub const Daemon = struct {
             return;
         } else |_| {}
 
-        paths.renameLock(self.opts.socket_path, new_path);
         std.fs.cwd().rename(self.opts.socket_path, new_path) catch {
             self.alloc.free(new_path);
             self.alloc.free(new_owned_name);
             conn.send(.err, "rename failed");
             return;
         };
+        // The lock follows the socket; if it cannot, put the socket back
+        // so the name and the lock never disagree.
+        if (!paths.renameLock(self.opts.socket_path, new_path)) {
+            std.fs.cwd().rename(new_path, self.opts.socket_path) catch {};
+            self.alloc.free(new_path);
+            self.alloc.free(new_owned_name);
+            conn.send(.err, "rename failed (lock)");
+            return;
+        }
 
         if (self.owned_name) |n| self.alloc.free(n);
         if (self.owned_socket_path) |p| self.alloc.free(p);

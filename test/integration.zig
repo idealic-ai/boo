@@ -3149,7 +3149,7 @@ test "deadlock: a wheel flood to a child that never reads leaves the daemon answ
     try std.testing.expect(try runBounded(&h, &.{ "peek", "jam" }, 5000));
 }
 
-test "deadlock: typed input to a child that never reads is queued, not dropped, and the daemon stays up" {
+test "deadlock: typed input to a child that never reads is queued in order and the daemon stays up" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc);
     defer h.deinit();
@@ -3267,4 +3267,83 @@ test "deadlock: a dead daemon's stale socket is still cleaned up" {
             try deadline.tick("stale socket never removed");
         } else |_| break;
     }
+}
+
+/// The pid of the daemon of `name`: the child prints its parent.
+fn daemonPid(h: *Harness, name: []const u8) !posix.pid_t {
+    const alloc = h.alloc;
+    var deadline = Deadline.init(default_timeout_ms);
+    while (true) {
+        const r = try h.run(&.{ "peek", name });
+        defer alloc.free(r.stdout);
+        defer alloc.free(r.stderr);
+        if (std.mem.indexOf(u8, r.stdout, "daemon=")) |at| {
+            const rest = r.stdout[at + 7 ..];
+            const end = std.mem.indexOfAny(u8, rest, "\r\n ") orelse rest.len;
+            if (std.fmt.parseInt(posix.pid_t, rest[0..end], 10)) |pid| return pid else |_| {}
+        }
+        try deadline.tick("daemon pid never printed");
+    }
+}
+
+test "deadlock: boo new over a live daemon whose socket is gone fails without leaving a dead socket, and the daemon binds again" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    try h.startDetached("orph", &.{ "sh", "-c", "echo daemon=$PPID; exec sleep 120" });
+    const pid = try daemonPid(&h, "orph");
+    const sock = try std.fmt.allocPrint(alloc, "{s}/orph.sock", .{h.dir});
+    defer alloc.free(sock);
+
+    // The daemon is stopped, so it cannot re-bind before the new process runs.
+    try posix.kill(pid, posix.SIG.STOP);
+    defer posix.kill(pid, posix.SIG.CONT) catch {};
+    try std.fs.cwd().deleteFile(sock);
+    try std.testing.expect(!try runBounded(&h, &.{ "new", "orph", "-d", "--", "sleep", "5" }, 5000));
+    // The refused newcomer left no socket file behind.
+    try std.testing.expectError(error.FileNotFound, std.fs.cwd().access(sock, .{}));
+
+    try posix.kill(pid, posix.SIG.CONT);
+    var deadline = Deadline.init(default_timeout_ms);
+    while (!try runBounded(&h, &.{ "peek", "orph" }, 3000)) {
+        try deadline.tick("the live daemon never bound its socket again");
+    }
+}
+
+test "deadlock: a socket file replaced by something else is replaced by the daemon's own again" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    try h.startDetached("swap", &.{ "sh", "-c", "exec sleep 120" });
+    const sock = try std.fmt.allocPrint(alloc, "{s}/swap.sock", .{h.dir});
+    defer alloc.free(sock);
+    // Let the daemon note which socket is its own, then swap it out.
+    std.Thread.sleep(2500 * std.time.ns_per_ms);
+    try std.fs.cwd().deleteFile(sock);
+    try std.fs.cwd().writeFile(.{ .sub_path = sock, .data = "not a socket" });
+
+    var deadline = Deadline.init(default_timeout_ms);
+    while (!try runBounded(&h, &.{ "peek", "swap" }, 3000)) {
+        try deadline.tick("the daemon never replaced the foreign file");
+    }
+}
+
+test "deadlock: typed input past the cap is refused visibly, not silently" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    var client = try PtyClient.spawn(&h, &.{ "new", "cap", "--", "sh", "-c", flooder }, 24, 80);
+    defer client.deinit();
+    try h.waitSessionUp("cap");
+    try client.waitFor("tick");
+
+    const typed = try alloc.alloc(u8, 3 * 1024 * 1024);
+    defer alloc.free(typed);
+    @memset(typed, 'k');
+    _ = try sendBounded(&client, typed, 4000);
+    try client.waitFor("pane is not reading input");
+    try std.testing.expect(try runBounded(&h, &.{"ls"}, 5000));
 }

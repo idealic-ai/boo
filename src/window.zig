@@ -71,17 +71,22 @@ pub const Window = struct {
     pending_in: std.ArrayList(u8) = .empty,
     /// Bytes of `pending_in` already written.
     pending_head: usize = 0,
+    /// The unsent queue may hold a wheel report (set when a chunk with
+    /// `ESC [ <` is queued): keeps the cap path from scanning needlessly.
+    maybe_wheel: bool = false,
 
     term: vt.Terminal,
     stream: Stream,
 
-    /// Past this many unsent bytes new input is refused (a child that
-    /// reads nothing for this long is not coming back).
+    /// Past this many unsent bytes wheel reports are dropped, then the
+    /// newest typed bytes are refused and the daemon says so (a child
+    /// that reads nothing for this long is not coming back).
     pub const max_pending_input: usize = 1 << 20;
     /// Unsent bytes beyond which wheel events are coalesced.
     pub const wheel_trim_threshold: usize = 256;
-    /// Most wheel events kept in the unsent queue; older ones drop.
-    pub const max_pending_wheel: usize = 8;
+    /// Net wheel steps per axis kept in the unsent queue (events that
+    /// cancel are always dropped; this caps only a one-way surplus).
+    pub const max_pending_wheel: usize = 1024;
 
     pub const Stream = vt.TerminalStream;
 
@@ -171,7 +176,7 @@ pub const Window = struct {
         const self = fromHandler(handler);
         if (self.passthrough and !self.feeding_discarded) return;
         if (self.pty_fd < 0) return;
-        self.queueInput(data) catch |err| {
+        _ = self.queueInput(data) catch |err| {
             log.warn("window: failed writing query response: {}", .{err});
         };
     }
@@ -244,24 +249,26 @@ pub const Window = struct {
         self.stream.nextSlice(bytes);
     }
 
+    /// Queue `bytes` for the child; the error is `InputQueueFull` when
+    /// some of them were refused (see `queueInput`).
     pub fn writeInput(self: *Window, bytes: []const u8) !void {
-        try self.queueInput(bytes);
+        const refused = try self.queueInput(bytes);
+        if (refused > 0) return error.InputQueueFull;
     }
 
     /// Queue `bytes` for the child and write what the master takes now.
-    /// Never blocks. Typed bytes are never dropped; only mouse-wheel
-    /// events in the unsent queue are (see `trimWheel`).
-    pub fn queueInput(self: *Window, bytes: []const u8) !void {
+    /// Never blocks. Returns how many bytes were REFUSED because the
+    /// unsent queue is at `max_pending_input`: then mouse-wheel reports
+    /// are dropped first (from the queue, then from `bytes`), and only if
+    /// typed bytes still do not fit are the newest of them refused. The
+    /// caller must tell the user; nothing here is silent.
+    pub fn queueInput(self: *Window, bytes: []const u8) !usize {
         if (self.pty_fd < 0) return error.WindowDead;
-        if (self.pending_in.items.len - self.pending_head + bytes.len > max_pending_input) {
-            return error.InputQueueFull;
-        }
         // Fast path: nothing waiting, so write straight through and
         // queue only what the master did not take.
         var rest = bytes;
         if (self.pending_in.items.len == self.pending_head) {
-            self.pending_in.clearRetainingCapacity();
-            self.pending_head = 0;
+            self.resetPending();
             while (rest.len > 0) {
                 const n = posix.write(self.pty_fd, rest) catch |err| switch (err) {
                     error.WouldBlock => break,
@@ -270,13 +277,68 @@ pub const Window = struct {
                 rest = rest[n..];
             }
         }
-        if (rest.len == 0) return;
+        if (rest.len == 0) return 0;
+
+        var refused: usize = 0;
+        const unsent = self.pending_in.items.len - self.pending_head;
+        if (unsent + rest.len > max_pending_input) {
+            // Wheel reports first: they are only a scroll position. Scan
+            // only what could hold one (a full queue of typed bytes must
+            // not cost a pass over 1 MiB per chunk).
+            if (self.maybe_wheel) {
+                self.trimWheel(0);
+                self.maybe_wheel = false;
+            }
+            const unsent2 = self.pending_in.items.len - self.pending_head;
+            var tmp: std.ArrayList(u8) = .empty;
+            defer tmp.deinit(self.alloc);
+            if (unsent2 + rest.len > max_pending_input and std.mem.indexOf(u8, rest, "\x1b[<") != null) {
+                try tmp.appendSlice(self.alloc, rest);
+                Window.trimWheelIn(tmp.items, &tmp, 0);
+                rest = tmp.items;
+            }
+            if (unsent2 + rest.len > max_pending_input) {
+                const room = max_pending_input -| unsent2;
+                refused = rest.len - room;
+                rest = rest[0..room];
+            }
+            try self.pending_in.appendSlice(self.alloc, rest);
+            if (std.mem.indexOf(u8, rest, "\x1b[<") != null) self.maybe_wheel = true;
+            return refused;
+        }
         try self.pending_in.appendSlice(self.alloc, rest);
-        if (self.pending_in.items.len - self.pending_head > wheel_trim_threshold) self.trimWheel();
+        if (std.mem.indexOf(u8, rest, "\x1b[<") != null) self.maybe_wheel = true;
+        // Scan only when this chunk could hold a wheel report: a typed
+        // stream must not cost a pass over the whole queue per key.
+        if (self.pending_in.items.len - self.pending_head > wheel_trim_threshold and
+            std.mem.indexOf(u8, rest, "\x1b[<") != null) self.trimWheel(max_pending_wheel);
+        return 0;
     }
 
     pub fn hasPendingInput(self: *const Window) bool {
         return self.pending_in.items.len > self.pending_head;
+    }
+
+    /// Forget the queue; give a large backing buffer back.
+    fn resetPending(self: *Window) void {
+        self.pending_head = 0;
+        self.maybe_wheel = false;
+        if (self.pending_in.capacity > 64 * 1024) {
+            self.pending_in.clearAndFree(self.alloc);
+        } else {
+            self.pending_in.clearRetainingCapacity();
+        }
+    }
+
+    /// Drop the written prefix once it is most of the buffer, so a child
+    /// that reads slowly but never empties the queue cannot make the
+    /// buffer grow without bound.
+    fn compactPending(self: *Window) void {
+        if (self.pending_head < 64 * 1024 and self.pending_head * 2 < self.pending_in.items.len) return;
+        const rest = self.pending_in.items.len - self.pending_head;
+        std.mem.copyForwards(u8, self.pending_in.items[0..rest], self.pending_in.items[self.pending_head..]);
+        self.pending_in.shrinkRetainingCapacity(rest);
+        self.pending_head = 0;
     }
 
     /// Write queued input until the master would block.
@@ -284,18 +346,19 @@ pub const Window = struct {
         if (self.pty_fd < 0) return;
         while (self.pending_in.items.len > self.pending_head) {
             const n = posix.write(self.pty_fd, self.pending_in.items[self.pending_head..]) catch |err| switch (err) {
-                error.WouldBlock => return,
+                error.WouldBlock => {
+                    self.compactPending();
+                    return;
+                },
                 else => {
                     log.warn("window: failed writing input: {}", .{err});
-                    self.pending_in.clearRetainingCapacity();
-                    self.pending_head = 0;
+                    self.resetPending();
                     return;
                 },
             };
             self.pending_head += n;
         }
-        self.pending_in.clearRetainingCapacity();
-        self.pending_head = 0;
+        self.resetPending();
     }
 
     /// Length of the SGR mouse-wheel report (`ESC [ < b ; x ; y M`)
@@ -324,40 +387,77 @@ pub const Window = struct {
         return i + 1;
     }
 
-    /// Drop the oldest wheel events of the unsent queue beyond
-    /// `max_pending_wheel`: a burst of wheel input is only ever the
-    /// scroll position, and newer events say it better.
-    fn trimWheel(self: *Window) void {
+    /// Reduce the wheel reports of the unsent queue to a net scroll of
+    /// at most `keep` steps per axis. Reports are deltas, so each axis
+    /// is summed (up cancels down, left cancels right) and only the
+    /// newest events of the surplus direction stay; typed bytes and
+    /// everything else keep their order.
+    fn trimWheel(self: *Window, keep: usize) void {
         const items = self.pending_in.items;
-        var count: usize = 0;
-        var i = self.pending_head;
-        while (i < items.len) {
-            if (wheelLen(items[i..])) |l| {
-                count += 1;
+        const out = trimWheelSlice(items[self.pending_head..], keep);
+        self.pending_in.shrinkRetainingCapacity(self.pending_head + out);
+    }
+
+    fn trimWheelIn(items: []u8, list: *std.ArrayList(u8), keep: usize) void {
+        const out = trimWheelSlice(items, keep);
+        list.shrinkRetainingCapacity(out);
+    }
+
+    /// Compact `buf` in place, dropping wheel reports as `trimWheel`
+    /// says; returns the new length.
+    fn trimWheelSlice(buf: []u8, keep: usize) usize {
+        var n = [4]usize{ 0, 0, 0, 0 }; // up, down, left, right
+        var i: usize = 0;
+        while (i < buf.len) {
+            if (wheelLen(buf[i..])) |l| {
+                n[wheelDir(buf[i..])] += 1;
                 i += l;
             } else i += 1;
         }
-        if (count <= max_pending_wheel) return;
-        var drop = count - max_pending_wheel;
-        var out = self.pending_head;
-        i = self.pending_head;
-        while (i < items.len) {
-            if (wheelLen(items[i..])) |l| {
-                if (drop > 0) {
-                    drop -= 1;
+        // Net surplus per axis, capped at `keep`.
+        var drop = [4]usize{ n[0], n[1], n[2], n[3] };
+        const axes = [2][2]usize{ .{ 0, 1 }, .{ 2, 3 } };
+        for (axes) |ax| {
+            const a = ax[0];
+            const b = ax[1];
+            if (n[a] >= n[b]) {
+                const k = @min(n[a] - n[b], keep);
+                drop[a] = n[a] - k;
+                drop[b] = n[b];
+            } else {
+                const k = @min(n[b] - n[a], keep);
+                drop[b] = n[b] - k;
+                drop[a] = n[a];
+            }
+        }
+        var out: usize = 0;
+        i = 0;
+        while (i < buf.len) {
+            if (wheelLen(buf[i..])) |l| {
+                const d = wheelDir(buf[i..]);
+                if (drop[d] > 0) {
+                    drop[d] -= 1;
                     i += l;
                     continue;
                 }
-                std.mem.copyForwards(u8, items[out .. out + l], items[i .. i + l]);
+                std.mem.copyForwards(u8, buf[out .. out + l], buf[i .. i + l]);
                 out += l;
                 i += l;
             } else {
-                items[out] = items[i];
+                buf[out] = buf[i];
                 out += 1;
                 i += 1;
             }
         }
-        self.pending_in.shrinkRetainingCapacity(out);
+        return out;
+    }
+
+    /// 0 up, 1 down, 2 left, 3 right, of a report `wheelLen` accepted.
+    fn wheelDir(buf: []const u8) usize {
+        var b: usize = 0;
+        var i: usize = 3;
+        while (std.ascii.isDigit(buf[i])) : (i += 1) b = b * 10 + (buf[i] - '0');
+        return b & 3;
     }
 
     /// Copy `input` to `writer` with OSC 11 background queries removed,
@@ -401,7 +501,7 @@ pub const Window = struct {
             "\x1b]11;rgb:{x:0>4}/{x:0>4}/{x:0>4}\x07",
             .{ bg.r, bg.g, bg.b },
         ) catch return;
-        self.queueInput(reply) catch |err| {
+        _ = self.queueInput(reply) catch |err| {
             log.warn("window: failed writing OSC 11 reply: {}", .{err});
         };
     }
@@ -906,7 +1006,7 @@ test "input to a child that reads nothing is queued, never blocks, and flushes i
     // Far more than a pipe holds (64 KiB): a blocking write would hang here.
     var chunk: [1024]u8 = undefined;
     for (&chunk, 0..) |*b, i| b.* = 'a' + @as(u8, @intCast(i % 16));
-    for (0..300) |_| try win.queueInput(&chunk);
+    for (0..300) |_| _ = try win.queueInput(&chunk);
     try std.testing.expect(win.hasPendingInput());
 
     // Drain what the child "reads" and flush the rest, repeatedly.
@@ -928,7 +1028,7 @@ test "input to a child that reads nothing is queued, never blocks, and flushes i
     try std.testing.expect(!win.hasPendingInput());
 }
 
-test "a burst of wheel events is trimmed to the newest, typed bytes are all kept" {
+test "a burst of wheel events is reduced to a net scroll, typed bytes are all kept" {
     const alloc = std.testing.allocator;
     var read_fd: posix.fd_t = undefined;
     var win = try nonblockingPipeWindow(alloc, &read_fd);
@@ -940,14 +1040,14 @@ test "a burst of wheel events is trimmed to the newest, typed bytes are all kept
     // Fill the pipe so everything after queues.
     var fill: [4096]u8 = undefined;
     @memset(&fill, 'x');
-    for (0..32) |_| try win.queueInput(&fill);
+    for (0..32) |_| _ = try win.queueInput(&fill);
     const base = win.pending_in.items.len - win.pending_head;
     try std.testing.expect(base > 0);
 
-    try win.queueInput("typed-1");
-    for (0..500) |_| try win.queueInput("\x1b[<64;10;20M");
-    try win.queueInput("typed-2");
-    for (0..500) |_| try win.queueInput("\x1b[<65;10;20M");
+    _ = try win.queueInput("typed-1");
+    for (0..500) |_| _ = try win.queueInput("\x1b[<64;10;20M");
+    _ = try win.queueInput("typed-2");
+    for (0..500) |_| _ = try win.queueInput("\x1b[<65;10;20M");
 
     const queued = win.pending_in.items[win.pending_head..];
     var wheels: usize = 0;
@@ -958,12 +1058,101 @@ test "a burst of wheel events is trimmed to the newest, typed bytes are all kept
             i += l;
         } else i += 1;
     }
-    try std.testing.expect(wheels <= Window.max_pending_wheel + 1);
+    // 500 up and 500 down cancel: the burst trims to nothing, not a
+    // reversed scroll.
+    try std.testing.expectEqual(@as(usize, 0), wheels);
     try std.testing.expect(std.mem.indexOf(u8, queued, "typed-1") != null);
     try std.testing.expect(std.mem.indexOf(u8, queued, "typed-2") != null);
-    // The newest wheel events survive, the oldest do not.
-    try std.testing.expect(std.mem.endsWith(u8, queued, "\x1b[<65;10;20M"));
-    try std.testing.expect(std.mem.count(u8, queued, "\x1b[<64;10;20M") < 500);
+    try std.testing.expect(std.mem.endsWith(u8, queued, "typed-2"));
+}
+
+test "a net scroll survives wheel trimming in its own direction, capped" {
+    const alloc = std.testing.allocator;
+    var read_fd: posix.fd_t = undefined;
+    var win = try nonblockingPipeWindow(alloc, &read_fd);
+    defer posix.close(read_fd);
+    defer posix.close(win.pty_fd);
+    defer win.term.deinit(alloc);
+    defer win.pending_in.deinit(alloc);
+    var fill: [4096]u8 = undefined;
+    @memset(&fill, 'x');
+    for (0..32) |_| _ = try win.queueInput(&fill);
+    for (0..400) |_| _ = try win.queueInput("\x1b[<64;10;20M");
+    for (0..100) |_| _ = try win.queueInput("\x1b[<65;10;20M");
+    const queued = win.pending_in.items[win.pending_head..];
+    // Net 300 up (400 - 100), no down left.
+    try std.testing.expectEqual(@as(usize, 300), std.mem.count(u8, queued, "\x1b[<64;10;20M"));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, queued, "\x1b[<65;10;20M"));
+}
+
+test "at the cap wheel reports go first, then the newest typed bytes are refused and counted" {
+    const alloc = std.testing.allocator;
+    var read_fd: posix.fd_t = undefined;
+    var win = try nonblockingPipeWindow(alloc, &read_fd);
+    defer posix.close(read_fd);
+    defer posix.close(win.pty_fd);
+    defer win.term.deinit(alloc);
+    defer win.pending_in.deinit(alloc);
+
+    // Jam the pipe, then fill the queue to the brim with typed bytes.
+    var chunk: [4096]u8 = undefined;
+    @memset(&chunk, 'k');
+    var refused: usize = 0;
+    var queued_total: usize = 0;
+    while (refused == 0) {
+        refused = try win.queueInput(&chunk);
+        queued_total += chunk.len - refused;
+        if (queued_total > 4 * Window.max_pending_input) return error.NeverReachedCap;
+    }
+    try std.testing.expect(refused > 0);
+    try std.testing.expectEqual(Window.max_pending_input, win.pending_in.items.len - win.pending_head);
+    // A further typed byte is refused, visibly (counted), never silently.
+    try std.testing.expectEqual(@as(usize, 1), try win.queueInput("z"));
+    try std.testing.expectError(error.InputQueueFull, win.writeInput("z"));
+    // The queue keeps its own bytes: nothing already accepted was lost.
+    try std.testing.expect(std.mem.indexOfScalar(u8, win.pending_in.items[win.pending_head..], 'z') == null);
+}
+
+test "at the cap queued wheel reports are dropped to make room for typed bytes" {
+    const alloc = std.testing.allocator;
+    var read_fd: posix.fd_t = undefined;
+    var win = try nonblockingPipeWindow(alloc, &read_fd);
+    defer posix.close(read_fd);
+    defer posix.close(win.pty_fd);
+    defer win.term.deinit(alloc);
+    defer win.pending_in.deinit(alloc);
+    var fill: [4096]u8 = undefined;
+    @memset(&fill, 'x');
+    for (0..32) |_| _ = try win.queueInput(&fill); // jam the pipe
+    // Leave wheel reports that do not cancel (alternating pairs would).
+    win.pending_in.clearRetainingCapacity();
+    win.pending_head = 0;
+    try win.pending_in.appendNTimes(alloc, 'a', Window.max_pending_input - 13 * 4);
+    for (0..4) |_| try win.pending_in.appendSlice(alloc, "\x1b[<64;10;20M\x1b");
+    win.maybe_wheel = true;
+    try std.testing.expectEqual(@as(usize, 0), try win.queueInput("typed!"));
+    try std.testing.expect(std.mem.endsWith(u8, win.pending_in.items, "typed!"));
+}
+
+test "a child that reads slowly never lets the queue buffer grow without bound" {
+    const alloc = std.testing.allocator;
+    var read_fd: posix.fd_t = undefined;
+    var win = try nonblockingPipeWindow(alloc, &read_fd);
+    defer posix.close(read_fd);
+    defer posix.close(win.pty_fd);
+    defer win.term.deinit(alloc);
+    defer win.pending_in.deinit(alloc);
+    var big: [4096]u8 = undefined;
+    @memset(&big, 'a');
+    // 900 KiB unsent, then rounds of: the child reads 4 KiB, flush, 4 KiB typed.
+    for (0..32 + 225) |_| _ = try win.queueInput(&big);
+    var rbuf: [4096]u8 = undefined;
+    for (0..2000) |_| {
+        _ = posix.read(read_fd, &rbuf) catch {};
+        win.flushInput();
+        _ = try win.queueInput(&big);
+    }
+    try std.testing.expect(win.pending_in.capacity < 4 * Window.max_pending_input);
 }
 
 test "wheelLen recognises SGR wheel reports and nothing else" {

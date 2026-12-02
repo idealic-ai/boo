@@ -1046,6 +1046,19 @@ fn runDaemon(
 }
 
 fn bindListen(alloc: std.mem.Allocator, sock_path: []const u8) !posix.fd_t {
+    // The lock first: it, not the socket file, is the mutual exclusion
+    // between daemons. Holding it, whatever sits at the socket path is
+    // stale (or a daemon older than the lock, probed below), so nothing
+    // here can leave a dead socket file behind a live daemon.
+    const lock_fd = paths.acquireLock(sock_path) catch |err| switch (err) {
+        error.WouldBlock => return error.SessionExists,
+        else => blk: {
+            std.log.warn("no session lock for {s}: {}; a busy daemon will look dead to ls", .{ sock_path, err });
+            break :blk @as(posix.fd_t, -1);
+        },
+    };
+    errdefer if (lock_fd >= 0) posix.close(lock_fd);
+
     const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
     errdefer posix.close(fd);
 
@@ -1056,13 +1069,11 @@ fn bindListen(alloc: std.mem.Allocator, sock_path: []const u8) !posix.fd_t {
 
     posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch |err| switch (err) {
         error.AddressInUse => {
-            // Either a live session or a stale socket file.
+            // A daemon older than the lock may still answer here.
             if (client.connect(alloc, sock_path)) |probe| {
                 posix.close(probe);
                 return error.SessionExists;
             } else |_| {
-                if (paths.ownerAlive(sock_path)) return error.SessionExists;
-                paths.removeLock(sock_path);
                 try std.fs.cwd().deleteFile(sock_path);
                 try posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
             }
@@ -1071,12 +1082,7 @@ fn bindListen(alloc: std.mem.Allocator, sock_path: []const u8) !posix.fd_t {
     };
 
     try posix.listen(fd, 8);
-    // The daemon's life-long lock (see paths.lockPath). The parent's copy
-    // closes after the fork; the daemon's keeps the lock.
-    held_lock_fd = paths.acquireLock(sock_path) catch |err| switch (err) {
-        error.WouldBlock => return error.SessionExists,
-        else => -1,
-    };
+    held_lock_fd = lock_fd;
     return fd;
 }
 

@@ -160,14 +160,24 @@ pub fn lockPath(buf: []u8, sock: []const u8) ?[]const u8 {
 
 /// Create the lock file for `sock` and take the lock. The returned fd
 /// stays open (close-on-exec) for the daemon's life. Error.WouldBlock
-/// means another daemon holds the name.
+/// means another daemon holds the name. A probe (`ownerAlive`) holds the
+/// lock for an instant, so a few tries ride over it.
 pub fn acquireLock(sock: []const u8) !std.posix.fd_t {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = lockPath(&buf, sock) orelse return error.NameTooLong;
     const fd = try std.posix.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600);
     errdefer std.posix.close(fd);
-    try std.posix.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB);
-    return fd;
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        std.posix.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB) catch |err| {
+            if (err == error.WouldBlock and tries < 5) {
+                std.Thread.sleep(10 * std.time.ns_per_ms);
+                continue;
+            }
+            return err;
+        };
+        return fd;
+    }
 }
 
 /// Whether a daemon holds the lock of `sock`. False when there is no
@@ -184,25 +194,23 @@ pub fn ownerAlive(sock: []const u8) bool {
 /// Remove a socket file that answers nothing, unless a daemon still owns
 /// it: a daemon that is only busy (a full listen backlog refuses
 /// connections too) must keep its socket. True when the file was removed.
+/// Lock files are never unlinked: a daemon may hold one, and deleting
+/// and recreating it would let two daemons hold "the" lock.
 pub fn removeIfStale(sock: []const u8) bool {
     if (ownerAlive(sock)) return false;
     std.fs.cwd().deleteFile(sock) catch {};
-    removeLock(sock);
     return true;
 }
 
-pub fn removeLock(sock: []const u8) void {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = lockPath(&buf, sock) orelse return;
-    std.fs.cwd().deleteFile(path) catch {};
-}
-
-pub fn renameLock(old_sock: []const u8, new_sock: []const u8) void {
+/// Move the lock file with a renamed socket (the held flock follows the
+/// inode). False when it could not be moved.
+pub fn renameLock(old_sock: []const u8, new_sock: []const u8) bool {
     var a: [std.fs.max_path_bytes]u8 = undefined;
     var b: [std.fs.max_path_bytes]u8 = undefined;
-    const from = lockPath(&a, old_sock) orelse return;
-    const to = lockPath(&b, new_sock) orelse return;
-    std.fs.cwd().rename(from, to) catch {};
+    const from = lockPath(&a, old_sock) orelse return false;
+    const to = lockPath(&b, new_sock) orelse return false;
+    std.fs.cwd().rename(from, to) catch |e| return e == error.FileNotFound;
+    return true;
 }
 
 /// Bind and listen on a Unix socket at `path` (listen backlog 8).
