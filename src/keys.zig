@@ -39,8 +39,64 @@ pub const Command = union(enum) {
     /// the detach as EOF-dangerous for the client's input drain.
     detach: u8,
     redraw,
+    /// A hook key (see `hookName`): `R` or `F`. The daemon arms it on
+    /// the first press and runs the hook on a second press.
+    hook: u8,
     unknown: u8,
 };
+
+/// How long a hook key stays armed after its first press.
+pub const hook_arm_ms: i64 = 3000;
+
+/// The hook file a prefix key runs, or null for a key that is not a
+/// hook key. Hook keys are capital letters on purpose: they stay clear
+/// of the lowercase screen-style bindings.
+pub fn hookName(key: u8) ?[]const u8 {
+    return switch (key) {
+        'R' => "restart",
+        'F' => "fresh",
+        else => null,
+    };
+}
+
+/// The two-press guard of a hook key: the first press arms it, a
+/// second press of the same key within `hook_arm_ms` fires it. A press
+/// of the other hook key, or one after the window has run out, arms
+/// again. Firing disarms.
+pub const HookArm = struct {
+    key: u8 = 0,
+    at_ms: i64 = 0,
+
+    pub const Press = enum { armed, fire };
+
+    pub fn press(self: *HookArm, key: u8, now_ms: i64) Press {
+        if (self.key == key and now_ms - self.at_ms <= hook_arm_ms and now_ms >= self.at_ms) {
+            self.* = .{};
+            return .fire;
+        }
+        self.* = .{ .key = key, .at_ms = now_ms };
+        return .armed;
+    }
+};
+
+/// The directory hooks are read from: $BOO_HOOKS_DIR, else
+/// $XDG_CONFIG_HOME/boo/hooks, else $HOME/.config/boo/hooks. Null when
+/// none of them is set. Caller frees.
+pub fn hooksDir(
+    alloc: std.mem.Allocator,
+    boo_hooks_dir: ?[]const u8,
+    xdg_config_home: ?[]const u8,
+    home: ?[]const u8,
+) !?[]u8 {
+    if (boo_hooks_dir) |d| if (d.len > 0) return try alloc.dupe(u8, d);
+    if (xdg_config_home) |d| if (d.len > 0) {
+        return try std.fs.path.join(alloc, &.{ d, "boo", "hooks" });
+    };
+    if (home) |d| if (d.len > 0) {
+        return try std.fs.path.join(alloc, &.{ d, ".config", "boo", "hooks" });
+    };
+    return null;
+}
 
 pub const Parser = struct {
     /// Whether the previous byte ended inside a prefix sequence.
@@ -201,6 +257,11 @@ pub const Parser = struct {
             if (plain and cp >= 0x20 and cp <= 0x7f) {
                 return dispatch(@intCast(cp), handler);
             }
+            // Shift+letter reports the unshifted letter plus the
+            // shift bit: that is the capital the hook keys bind.
+            if (mods == 0x1 and cp >= 'a' and cp <= 'z') {
+                return dispatch(@intCast(cp - 0x20), handler);
+            }
             return handler.command(.{
                 .unknown = if (cp <= 0x7f) @intCast(cp) else '?',
             });
@@ -241,6 +302,10 @@ pub const Parser = struct {
             if (plain and key.cp >= 0x20 and key.cp <= 0x7f) {
                 return dispatch(@intCast(key.cp), handler);
             }
+            // Shift+letter: xterm reports the capital; take either.
+            if (mods == 0x1 and key.cp >= 'A' and key.cp <= 'z' and std.ascii.isAlphabetic(@intCast(key.cp))) {
+                return dispatch(std.ascii.toUpper(@intCast(key.cp)), handler);
+            }
             return handler.command(.{
                 .unknown = if (key.cp <= 0x7f) @intCast(key.cp) else '?',
             });
@@ -276,6 +341,7 @@ pub const Parser = struct {
             'd', 0x04 => try handler.command(.{ .detach = byte }),
             'l', 0x0c => try handler.command(.redraw),
             'a' => try handler.command(.{ .forward = &.{escape_byte} }),
+            'R', 'F' => try handler.command(.{ .hook = byte }),
             else => try handler.command(.{ .unknown = byte }),
         }
     }
@@ -747,4 +813,66 @@ test "modify: kitty and modify decode side by side" {
     try p.feed("\x1b[97;5u\x1b[27;5;100~", both, &h);
     try std.testing.expectEqual(Command{ .detach = 0x04 }, h.cmds.items[1]);
     try std.testing.expectEqual(@as(usize, 0), h.forwarded.items.len);
+}
+
+test "hook keys R and F dispatch as hook commands" {
+    var h: TestHandler = .{ .alloc = std.testing.allocator };
+    defer h.deinit();
+    var p: Parser = .{};
+    try p.feed("\x01R\x01F", .{}, &h);
+    try std.testing.expectEqual(@as(usize, 2), h.cmds.items.len);
+    try std.testing.expectEqual(Command{ .hook = 'R' }, h.cmds.items[0]);
+    try std.testing.expectEqual(Command{ .hook = 'F' }, h.cmds.items[1]);
+    try std.testing.expectEqual(@as(usize, 0), h.forwarded.items.len);
+    // Lowercase r and f stay unbound.
+    try p.feed("\x01r", .{}, &h);
+    try std.testing.expectEqual(Command{ .unknown = 'r' }, h.cmds.items[2]);
+}
+
+test "hook keys decode from Shift+letter in kitty and modifyOtherKeys" {
+    var h: TestHandler = .{ .alloc = std.testing.allocator };
+    defer h.deinit();
+    var p: Parser = .{};
+    // Kitty: Shift+r is 'r' with mods 2; modifyOtherKeys: CSI 27;2;82~.
+    try p.feed("\x1b[97;5u\x1b[114;2u", .{ .kitty = true }, &h);
+    try std.testing.expectEqual(Command{ .hook = 'R' }, h.cmds.items[0]);
+    try p.feed("\x1b[27;5;97~\x1b[27;2;70~", .{ .modify = true }, &h);
+    try std.testing.expectEqual(Command{ .hook = 'F' }, h.cmds.items[1]);
+    try std.testing.expectEqual(@as(usize, 0), h.forwarded.items.len);
+}
+
+test "hook arm: first press arms, second within 3s fires, then disarms" {
+    var a: HookArm = .{};
+    try std.testing.expectEqual(HookArm.Press.armed, a.press('R', 10_000));
+    try std.testing.expectEqual(HookArm.Press.fire, a.press('R', 12_999));
+    // Firing disarmed it: the next press arms again.
+    try std.testing.expectEqual(HookArm.Press.armed, a.press('R', 13_000));
+}
+
+test "hook arm: a late second press or the other key only re-arms" {
+    var a: HookArm = .{};
+    try std.testing.expectEqual(HookArm.Press.armed, a.press('R', 0));
+    try std.testing.expectEqual(HookArm.Press.armed, a.press('R', hook_arm_ms + 1));
+    try std.testing.expectEqual(HookArm.Press.armed, a.press('F', hook_arm_ms + 2));
+    // R was dropped by F, so R now arms rather than fires.
+    try std.testing.expectEqual(HookArm.Press.armed, a.press('R', hook_arm_ms + 3));
+    try std.testing.expectEqual(HookArm.Press.fire, a.press('R', hook_arm_ms + 4));
+}
+
+test "hook names and the hooks dir lookup" {
+    try std.testing.expectEqualStrings("restart", hookName('R').?);
+    try std.testing.expectEqualStrings("fresh", hookName('F').?);
+    try std.testing.expect(hookName('d') == null);
+
+    const a = std.testing.allocator;
+    const env = (try hooksDir(a, "/x/h", "/cfg", "/home/u")).?;
+    defer a.free(env);
+    try std.testing.expectEqualStrings("/x/h", env);
+    const xdg = (try hooksDir(a, null, "/cfg", "/home/u")).?;
+    defer a.free(xdg);
+    try std.testing.expectEqualStrings("/cfg/boo/hooks", xdg);
+    const home = (try hooksDir(a, "", "", "/home/u")).?;
+    defer a.free(home);
+    try std.testing.expectEqualStrings("/home/u/.config/boo/hooks", home);
+    try std.testing.expect((try hooksDir(a, null, null, null)) == null);
 }
