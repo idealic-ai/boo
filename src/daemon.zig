@@ -142,6 +142,7 @@ pub const Daemon = struct {
 
     conns: std.ArrayList(*Conn) = .empty,
     key_parser: keys.Parser = .{},
+    last_rebind_check_ms: i64 = 0,
 
     /// Owned replacements for opts.name and opts.socket_path after a
     /// rename; the startup values are borrowed from the caller.
@@ -229,6 +230,27 @@ pub const Daemon = struct {
         posix.close(self.opts.listen_fd);
         self.opts.listen_fd = -1;
         std.fs.cwd().deleteFile(self.opts.socket_path) catch {};
+        paths.removeLock(self.opts.socket_path);
+    }
+
+    /// Something (another process's idea of "stale", a tmp cleaner)
+    /// removed the socket file while this daemon lives: bind a fresh
+    /// socket at the same path so the session is reachable again.
+    fn rebindIfMissing(self: *Daemon) void {
+        if (self.opts.listen_fd < 0) return;
+        const now = std.time.milliTimestamp();
+        if (now - self.last_rebind_check_ms < 1000) return;
+        self.last_rebind_check_ms = now;
+        std.fs.cwd().access(self.opts.socket_path, .{}) catch |err| {
+            if (err != error.FileNotFound) return;
+            const fd = paths.bindUnix(self.opts.socket_path) catch |e| {
+                log.warn("rebind of {s} failed: {}", .{ self.opts.socket_path, e });
+                return;
+            };
+            posix.close(self.opts.listen_fd);
+            self.opts.listen_fd = fd;
+            log.warn("socket {s} was removed; bound again", .{self.opts.socket_path});
+        };
     }
 
     fn loop(self: *Daemon) !void {
@@ -274,12 +296,20 @@ pub const Daemon = struct {
             }
             if (self.liveWindow()) |w| {
                 if (w.pty_fd >= 0) {
-                    try fds.append(self.alloc, .{ .fd = w.pty_fd, .events = posix.POLL.IN, .revents = 0 });
+                    // POLLOUT while input waits: the master is
+                    // non-blocking, and a child busy writing output must
+                    // not stall this loop by not reading its input.
+                    var wev: i16 = posix.POLL.IN;
+                    if (w.hasPendingInput()) wev |= posix.POLL.OUT;
+                    try fds.append(self.alloc, .{ .fd = w.pty_fd, .events = wev, .revents = 0 });
                     try refs.append(self.alloc, .{ .window = w });
                 }
             }
 
-            _ = try posix.poll(fds.items, -1);
+            // A bounded wait so a socket file that went missing is
+            // noticed and bound again (see `rebindIfMissing`).
+            _ = try posix.poll(fds.items, 2000);
+            self.rebindIfMissing();
 
             for (fds.items, refs.items) |pfd, ref| {
                 if (pfd.revents == 0) continue;
@@ -296,7 +326,12 @@ pub const Daemon = struct {
                             self.serviceConn(c, &buf);
                         }
                     },
-                    .window => |w| self.serviceWindow(w, &buf),
+                    .window => |w| {
+                        if ((pfd.revents & posix.POLL.OUT) != 0) w.flushInput();
+                        if ((pfd.revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+                            self.serviceWindow(w, &buf);
+                        }
+                    },
                 }
                 if (self.quitting) break;
             }
@@ -638,6 +673,7 @@ pub const Daemon = struct {
             return;
         } else |_| {}
 
+        paths.renameLock(self.opts.socket_path, new_path);
         std.fs.cwd().rename(self.opts.socket_path, new_path) catch {
             self.alloc.free(new_path);
             self.alloc.free(new_owned_name);
@@ -657,6 +693,8 @@ pub const Daemon = struct {
 
     fn serviceWindow(self: *Daemon, win: *Window, buf: []u8) void {
         const n = posix.read(win.pty_fd, buf) catch |err| n: {
+            // Non-blocking master: nothing to read right now.
+            if (err == error.WouldBlock) return;
             // EIO means the slave side is fully closed: window is done.
             if (err != error.InputOutput) {
                 log.warn("window read error: {}", .{err});

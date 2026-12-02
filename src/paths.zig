@@ -148,6 +148,77 @@ pub fn listSessions(alloc: std.mem.Allocator, dir_path: []const u8) ![][]u8 {
     return names.toOwnedSlice(alloc);
 }
 
+/// The lock file of a session socket: `<name>.sock` -> `<name>.lock`. The
+/// daemon holds an exclusive flock on it for its whole life, so the lock
+/// says "a daemon is alive" even when its socket refuses connections
+/// (a full backlog) or is gone. The kernel drops the lock when the
+/// daemon dies, however it dies.
+pub fn lockPath(buf: []u8, sock: []const u8) ?[]const u8 {
+    const stem = if (std.mem.endsWith(u8, sock, ".sock")) sock[0 .. sock.len - 5] else sock;
+    return std.fmt.bufPrint(buf, "{s}.lock", .{stem}) catch null;
+}
+
+/// Create the lock file for `sock` and take the lock. The returned fd
+/// stays open (close-on-exec) for the daemon's life. Error.WouldBlock
+/// means another daemon holds the name.
+pub fn acquireLock(sock: []const u8) !std.posix.fd_t {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = lockPath(&buf, sock) orelse return error.NameTooLong;
+    const fd = try std.posix.open(path, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600);
+    errdefer std.posix.close(fd);
+    try std.posix.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB);
+    return fd;
+}
+
+/// Whether a daemon holds the lock of `sock`. False when there is no
+/// lock file (a daemon older than the lock, or none) or nobody holds it.
+pub fn ownerAlive(sock: []const u8) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = lockPath(&buf, sock) orelse return false;
+    const fd = std.posix.open(path, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0) catch return false;
+    defer std.posix.close(fd);
+    std.posix.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB) catch |err| return err == error.WouldBlock;
+    return false;
+}
+
+/// Remove a socket file that answers nothing, unless a daemon still owns
+/// it: a daemon that is only busy (a full listen backlog refuses
+/// connections too) must keep its socket. True when the file was removed.
+pub fn removeIfStale(sock: []const u8) bool {
+    if (ownerAlive(sock)) return false;
+    std.fs.cwd().deleteFile(sock) catch {};
+    removeLock(sock);
+    return true;
+}
+
+pub fn removeLock(sock: []const u8) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = lockPath(&buf, sock) orelse return;
+    std.fs.cwd().deleteFile(path) catch {};
+}
+
+pub fn renameLock(old_sock: []const u8, new_sock: []const u8) void {
+    var a: [std.fs.max_path_bytes]u8 = undefined;
+    var b: [std.fs.max_path_bytes]u8 = undefined;
+    const from = lockPath(&a, old_sock) orelse return;
+    const to = lockPath(&b, new_sock) orelse return;
+    std.fs.cwd().rename(from, to) catch {};
+}
+
+/// Bind and listen on a Unix socket at `path` (listen backlog 8).
+pub fn bindUnix(path: []const u8) !std.posix.fd_t {
+    const posix = std.posix;
+    const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
+    errdefer posix.close(fd);
+    var addr: posix.sockaddr.un = .{ .family = posix.AF.UNIX, .path = undefined };
+    if (path.len >= addr.path.len) return error.NameTooLong;
+    @memset(&addr.path, 0);
+    @memcpy(addr.path[0..path.len], path);
+    try posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
+    try posix.listen(fd, 8);
+    return fd;
+}
+
 test "validateName" {
     try validateName("work");
     try validateName("a-b_c.d2");
@@ -247,4 +318,31 @@ test "socketDirFrom falls back when the runtime dir is unusable" {
         defer alloc.free(dir);
         try std.testing.expectEqualStrings(fallback, dir);
     }
+}
+
+test "a session lock reports a live owner and goes stale when the owner's fd closes" {
+    const alloc = std.testing.allocator;
+    const dir = try std.fmt.allocPrint(alloc, "/tmp/bootest-lock-{x}", .{std.crypto.random.int(u32)});
+    defer alloc.free(dir);
+    try std.fs.cwd().makePath(dir);
+    defer std.fs.cwd().deleteTree(dir) catch {};
+    const sock = try std.fmt.allocPrint(alloc, "{s}/s.sock", .{dir});
+    defer alloc.free(sock);
+
+    // No lock file at all: not alive (a daemon older than the lock).
+    try std.testing.expect(!ownerAlive(sock));
+
+    const fd = try acquireLock(sock);
+    try std.testing.expect(ownerAlive(sock));
+    // A second daemon cannot take the same name.
+    try std.testing.expectError(error.WouldBlock, acquireLock(sock));
+    // removeIfStale leaves a live owner's socket file alone.
+    try std.fs.cwd().writeFile(.{ .sub_path = sock, .data = "" });
+    try std.testing.expect(!removeIfStale(sock));
+    try std.fs.cwd().access(sock, .{});
+
+    std.posix.close(fd);
+    try std.testing.expect(!ownerAlive(sock));
+    try std.testing.expect(removeIfStale(sock));
+    try std.testing.expectError(error.FileNotFound, std.fs.cwd().access(sock, .{}));
 }

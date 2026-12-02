@@ -64,8 +64,24 @@ pub const Window = struct {
     /// daemon repaints from terminal state on screen switches instead.
     alt_filter: altscreen.Filter = .{ .discard_after_switch = true },
 
+    /// Input bound for the child that the PTY master has not taken yet.
+    /// The master is non-blocking: a child that is busy writing output
+    /// and not reading its input must never stall the daemon, which has
+    /// to keep reading that output. The daemon flushes this on POLLOUT.
+    pending_in: std.ArrayList(u8) = .empty,
+    /// Bytes of `pending_in` already written.
+    pending_head: usize = 0,
+
     term: vt.Terminal,
     stream: Stream,
+
+    /// Past this many unsent bytes new input is refused (a child that
+    /// reads nothing for this long is not coming back).
+    pub const max_pending_input: usize = 1 << 20;
+    /// Unsent bytes beyond which wheel events are coalesced.
+    pub const wheel_trim_threshold: usize = 256;
+    /// Most wheel events kept in the unsent queue; older ones drop.
+    pub const max_pending_wheel: usize = 8;
 
     pub const Stream = vt.TerminalStream;
 
@@ -102,6 +118,11 @@ pub const Window = struct {
         };
         errdefer alloc.free(self.command_title);
 
+        // Non-blocking master: see `pending_in`.
+        const fl = try posix.fcntl(spawned.master, posix.F.GETFL, 0);
+        const nb: usize = @intCast(@as(u32, @bitCast(posix.O{ .NONBLOCK = true })));
+        _ = try posix.fcntl(spawned.master, posix.F.SETFL, fl | nb);
+
         self.term = try vt.Terminal.init(alloc, .{
             .cols = cols,
             .rows = rows,
@@ -130,6 +151,7 @@ pub const Window = struct {
         self.stream.deinit();
         self.term.deinit(self.alloc);
         self.alloc.free(self.command_title);
+        self.pending_in.deinit(self.alloc);
         if (self.pty_fd >= 0) posix.close(self.pty_fd);
         self.alloc.destroy(self);
     }
@@ -149,7 +171,7 @@ pub const Window = struct {
         const self = fromHandler(handler);
         if (self.passthrough and !self.feeding_discarded) return;
         if (self.pty_fd < 0) return;
-        protocol.writeAll(self.pty_fd, data) catch |err| {
+        self.queueInput(data) catch |err| {
             log.warn("window: failed writing query response: {}", .{err});
         };
     }
@@ -223,8 +245,119 @@ pub const Window = struct {
     }
 
     pub fn writeInput(self: *Window, bytes: []const u8) !void {
+        try self.queueInput(bytes);
+    }
+
+    /// Queue `bytes` for the child and write what the master takes now.
+    /// Never blocks. Typed bytes are never dropped; only mouse-wheel
+    /// events in the unsent queue are (see `trimWheel`).
+    pub fn queueInput(self: *Window, bytes: []const u8) !void {
         if (self.pty_fd < 0) return error.WindowDead;
-        try protocol.writeAll(self.pty_fd, bytes);
+        if (self.pending_in.items.len - self.pending_head + bytes.len > max_pending_input) {
+            return error.InputQueueFull;
+        }
+        // Fast path: nothing waiting, so write straight through and
+        // queue only what the master did not take.
+        var rest = bytes;
+        if (self.pending_in.items.len == self.pending_head) {
+            self.pending_in.clearRetainingCapacity();
+            self.pending_head = 0;
+            while (rest.len > 0) {
+                const n = posix.write(self.pty_fd, rest) catch |err| switch (err) {
+                    error.WouldBlock => break,
+                    else => return err,
+                };
+                rest = rest[n..];
+            }
+        }
+        if (rest.len == 0) return;
+        try self.pending_in.appendSlice(self.alloc, rest);
+        if (self.pending_in.items.len - self.pending_head > wheel_trim_threshold) self.trimWheel();
+    }
+
+    pub fn hasPendingInput(self: *const Window) bool {
+        return self.pending_in.items.len > self.pending_head;
+    }
+
+    /// Write queued input until the master would block.
+    pub fn flushInput(self: *Window) void {
+        if (self.pty_fd < 0) return;
+        while (self.pending_in.items.len > self.pending_head) {
+            const n = posix.write(self.pty_fd, self.pending_in.items[self.pending_head..]) catch |err| switch (err) {
+                error.WouldBlock => return,
+                else => {
+                    log.warn("window: failed writing input: {}", .{err});
+                    self.pending_in.clearRetainingCapacity();
+                    self.pending_head = 0;
+                    return;
+                },
+            };
+            self.pending_head += n;
+        }
+        self.pending_in.clearRetainingCapacity();
+        self.pending_head = 0;
+    }
+
+    /// Length of the SGR mouse-wheel report (`ESC [ < b ; x ; y M`)
+    /// starting at `buf[0]`, or null when it is not one.
+    pub fn wheelLen(buf: []const u8) ?usize {
+        if (buf.len < 9 or buf[0] != 0x1b or buf[1] != '[' or buf[2] != '<') return null;
+        var i: usize = 3;
+        var b: usize = 0;
+        const start = i;
+        while (i < buf.len and std.ascii.isDigit(buf[i])) : (i += 1) {
+            b = b * 10 + (buf[i] - '0');
+            if (b > 255) return null;
+        }
+        if (i == start) return null;
+        // Wheel: bit 6 set, motion bit clear.
+        if (b & 64 == 0 or b & 32 != 0) return null;
+        var fields: usize = 0;
+        while (fields < 2) : (fields += 1) {
+            if (i >= buf.len or buf[i] != ';') return null;
+            i += 1;
+            const fs = i;
+            while (i < buf.len and std.ascii.isDigit(buf[i])) : (i += 1) {}
+            if (i == fs or i - fs > 5) return null;
+        }
+        if (i >= buf.len or buf[i] != 'M') return null;
+        return i + 1;
+    }
+
+    /// Drop the oldest wheel events of the unsent queue beyond
+    /// `max_pending_wheel`: a burst of wheel input is only ever the
+    /// scroll position, and newer events say it better.
+    fn trimWheel(self: *Window) void {
+        const items = self.pending_in.items;
+        var count: usize = 0;
+        var i = self.pending_head;
+        while (i < items.len) {
+            if (wheelLen(items[i..])) |l| {
+                count += 1;
+                i += l;
+            } else i += 1;
+        }
+        if (count <= max_pending_wheel) return;
+        var drop = count - max_pending_wheel;
+        var out = self.pending_head;
+        i = self.pending_head;
+        while (i < items.len) {
+            if (wheelLen(items[i..])) |l| {
+                if (drop > 0) {
+                    drop -= 1;
+                    i += l;
+                    continue;
+                }
+                std.mem.copyForwards(u8, items[out .. out + l], items[i .. i + l]);
+                out += l;
+                i += l;
+            } else {
+                items[out] = items[i];
+                out += 1;
+                i += 1;
+            }
+        }
+        self.pending_in.shrinkRetainingCapacity(out);
     }
 
     /// Copy `input` to `writer` with OSC 11 background queries removed,
@@ -268,7 +401,7 @@ pub const Window = struct {
             "\x1b]11;rgb:{x:0>4}/{x:0>4}/{x:0>4}\x07",
             .{ bg.r, bg.g, bg.b },
         ) catch return;
-        protocol.writeAll(self.pty_fd, reply) catch |err| {
+        self.queueInput(reply) catch |err| {
             log.warn("window: failed writing OSC 11 reply: {}", .{err});
         };
     }
@@ -745,4 +878,103 @@ test "color-scheme DSR answered from background luminance" {
     win.feed("\x1b[?996n");
     const n2 = try posix.read(read_fd, &buf);
     try std.testing.expectEqualStrings("\x1b[?997;1n", buf[0..n2]);
+}
+
+fn nonblockingPipeWindow(alloc: std.mem.Allocator, read_fd: *posix.fd_t) !Window {
+    const fds = try posix.pipe2(.{ .NONBLOCK = true });
+    read_fd.* = fds[0];
+    return .{
+        .alloc = alloc,
+        .pty_fd = fds[1],
+        .child_pid = -1,
+        .command_title = "test",
+        .last_output_ms = 0,
+        .term = try vt.Terminal.init(alloc, .{ .cols = 20, .rows = 5 }),
+        .stream = undefined,
+    };
+}
+
+test "input to a child that reads nothing is queued, never blocks, and flushes in order" {
+    const alloc = std.testing.allocator;
+    var read_fd: posix.fd_t = undefined;
+    var win = try nonblockingPipeWindow(alloc, &read_fd);
+    defer posix.close(read_fd);
+    defer posix.close(win.pty_fd);
+    defer win.term.deinit(alloc);
+    defer win.pending_in.deinit(alloc);
+
+    // Far more than a pipe holds (64 KiB): a blocking write would hang here.
+    var chunk: [1024]u8 = undefined;
+    for (&chunk, 0..) |*b, i| b.* = 'a' + @as(u8, @intCast(i % 16));
+    for (0..300) |_| try win.queueInput(&chunk);
+    try std.testing.expect(win.hasPendingInput());
+
+    // Drain what the child "reads" and flush the rest, repeatedly.
+    var total: usize = 0;
+    var buf: [4096]u8 = undefined;
+    var guard: usize = 0;
+    while (total < 300 * 1024 and guard < 100_000) : (guard += 1) {
+        win.flushInput();
+        const n = posix.read(read_fd, &buf) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => return err,
+        };
+        for (buf[0..n], 0..) |b, i| {
+            try std.testing.expectEqual('a' + @as(u8, @intCast((total + i) % 16)), b);
+        }
+        total += n;
+    }
+    try std.testing.expectEqual(@as(usize, 300 * 1024), total);
+    try std.testing.expect(!win.hasPendingInput());
+}
+
+test "a burst of wheel events is trimmed to the newest, typed bytes are all kept" {
+    const alloc = std.testing.allocator;
+    var read_fd: posix.fd_t = undefined;
+    var win = try nonblockingPipeWindow(alloc, &read_fd);
+    defer posix.close(read_fd);
+    defer posix.close(win.pty_fd);
+    defer win.term.deinit(alloc);
+    defer win.pending_in.deinit(alloc);
+
+    // Fill the pipe so everything after queues.
+    var fill: [4096]u8 = undefined;
+    @memset(&fill, 'x');
+    for (0..32) |_| try win.queueInput(&fill);
+    const base = win.pending_in.items.len - win.pending_head;
+    try std.testing.expect(base > 0);
+
+    try win.queueInput("typed-1");
+    for (0..500) |_| try win.queueInput("\x1b[<64;10;20M");
+    try win.queueInput("typed-2");
+    for (0..500) |_| try win.queueInput("\x1b[<65;10;20M");
+
+    const queued = win.pending_in.items[win.pending_head..];
+    var wheels: usize = 0;
+    var i: usize = 0;
+    while (i < queued.len) {
+        if (Window.wheelLen(queued[i..])) |l| {
+            wheels += 1;
+            i += l;
+        } else i += 1;
+    }
+    try std.testing.expect(wheels <= Window.max_pending_wheel + 1);
+    try std.testing.expect(std.mem.indexOf(u8, queued, "typed-1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, queued, "typed-2") != null);
+    // The newest wheel events survive, the oldest do not.
+    try std.testing.expect(std.mem.endsWith(u8, queued, "\x1b[<65;10;20M"));
+    try std.testing.expect(std.mem.count(u8, queued, "\x1b[<64;10;20M") < 500);
+}
+
+test "wheelLen recognises SGR wheel reports and nothing else" {
+    try std.testing.expectEqual(@as(?usize, 12), Window.wheelLen("\x1b[<64;10;20Mrest"));
+    try std.testing.expectEqual(@as(?usize, 11), Window.wheelLen("\x1b[<65;1;20M"));
+    // Ctrl+wheel (64 + 16), still a wheel.
+    try std.testing.expect(Window.wheelLen("\x1b[<80;10;20M") != null);
+    // A click, a motion, a release, an arrow key and plain text are not.
+    try std.testing.expect(Window.wheelLen("\x1b[<0;10;20M") == null);
+    try std.testing.expect(Window.wheelLen("\x1b[<35;10;20M") == null);
+    try std.testing.expect(Window.wheelLen("\x1b[<64;10;20m") == null);
+    try std.testing.expect(Window.wheelLen("\x1b[A") == null);
+    try std.testing.expect(Window.wheelLen("hello world!") == null);
 }

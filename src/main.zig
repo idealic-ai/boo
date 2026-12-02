@@ -186,8 +186,9 @@ pub fn sessionInfo(alloc: std.mem.Allocator, dir: []const u8, name: []const u8, 
     const result = client.control(alloc, sock, &.{"info"}, timeout_ms) catch |err| {
         // A timeout means the daemon is busy, not gone; keep the socket.
         if (err == error.Timeout) return null;
-        // Stale socket: the daemon is gone.
-        std.fs.cwd().deleteFile(sock) catch {};
+        // A refused connection is a dead daemon only when none holds
+        // the session's lock; a busy one (full backlog) keeps its socket.
+        _ = paths.removeIfStale(sock);
         return null;
     };
     errdefer alloc.free(result.text);
@@ -353,6 +354,8 @@ fn createSession(
         runDaemon(alloc, name, sock, listen_fd, cmd_argv, rows, cols, cwd);
     }
     posix.close(listen_fd);
+    if (held_lock_fd >= 0) posix.close(held_lock_fd);
+    held_lock_fd = -1;
 
     if (detached) {
         // The name on stdout so scripts can capture it.
@@ -816,7 +819,7 @@ fn cmdKill(alloc: std.mem.Allocator, args: []const [:0]const u8) !void {
             const sock = try paths.socketPath(alloc, dir, name);
             defer alloc.free(sock);
             const result = client.control(alloc, sock, &.{"quit"}, null) catch {
-                std.fs.cwd().deleteFile(sock) catch {};
+                _ = paths.removeIfStale(sock);
                 continue;
             };
             alloc.free(result.text);
@@ -1058,6 +1061,8 @@ fn bindListen(alloc: std.mem.Allocator, sock_path: []const u8) !posix.fd_t {
                 posix.close(probe);
                 return error.SessionExists;
             } else |_| {
+                if (paths.ownerAlive(sock_path)) return error.SessionExists;
+                paths.removeLock(sock_path);
                 try std.fs.cwd().deleteFile(sock_path);
                 try posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un));
             }
@@ -1066,8 +1071,18 @@ fn bindListen(alloc: std.mem.Allocator, sock_path: []const u8) !posix.fd_t {
     };
 
     try posix.listen(fd, 8);
+    // The daemon's life-long lock (see paths.lockPath). The parent's copy
+    // closes after the fork; the daemon's keeps the lock.
+    held_lock_fd = paths.acquireLock(sock_path) catch |err| switch (err) {
+        error.WouldBlock => return error.SessionExists,
+        else => -1,
+    };
     return fd;
 }
+
+/// The lock fd bindListen took; the daemon child keeps it, `boo new`
+/// closes its copy after the fork.
+var held_lock_fd: posix.fd_t = -1;
 
 // -- Tests ----------------------------------------------------------------
 
