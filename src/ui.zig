@@ -2804,8 +2804,12 @@ const Ui = struct {
                 self.setMessage("kill {s} timed out", .{name});
                 return;
             }
-            // The daemon is already gone; remove the stale socket.
-            std.fs.cwd().deleteFile(sock) catch {};
+            // Refused: gone, or only busy. A daemon that still holds its
+            // lock keeps its socket.
+            if (!paths.removeIfStale(sock)) {
+                self.setMessage("kill {s}: daemon is busy, try again", .{name});
+                return;
+            }
             self.refreshSessions() catch {};
             return;
         };

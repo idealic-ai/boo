@@ -108,7 +108,11 @@ boo kill build                         # 5. clean up
 - **Sending input**: `send --text` is literal: no escape processing, no
   implicit newline, no quoting layer to fight. `--enter` submits,
   `--key Enter,C-c,Up` names control keys, and stdin mode is binary
-  safe.
+  safe. Input never blocks the session: if the program is not reading,
+  boo queues up to 1 MiB for it, then refuses more (`send` fails, an
+  attached terminal shows "pane is not reading input"). A refused chunk
+  is refused whole, and a flood of mouse-wheel reports is reduced to its
+  net scroll first.
 - **Machine-readable output**: `ls --json` and `peek --json`.
 - **Exit codes**: `0` success, `1` error, `2` usage error, `3` no such
   session, `4` wait timed out.

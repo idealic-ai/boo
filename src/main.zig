@@ -186,8 +186,9 @@ pub fn sessionInfo(alloc: std.mem.Allocator, dir: []const u8, name: []const u8, 
     const result = client.control(alloc, sock, &.{"info"}, timeout_ms) catch |err| {
         // A timeout means the daemon is busy, not gone; keep the socket.
         if (err == error.Timeout) return null;
-        // Stale socket: the daemon is gone.
-        std.fs.cwd().deleteFile(sock) catch {};
+        // A refused connection is a dead daemon only when none holds
+        // the session's lock; a busy one (full backlog) keeps its socket.
+        _ = paths.removeIfStale(sock);
         return null;
     };
     errdefer alloc.free(result.text);
@@ -353,6 +354,8 @@ fn createSession(
         runDaemon(alloc, name, sock, listen_fd, cmd_argv, rows, cols, cwd);
     }
     posix.close(listen_fd);
+    if (held_lock_fd >= 0) posix.close(held_lock_fd);
+    held_lock_fd = -1;
 
     if (detached) {
         // The name on stdout so scripts can capture it.
@@ -816,7 +819,7 @@ fn cmdKill(alloc: std.mem.Allocator, args: []const [:0]const u8) !void {
             const sock = try paths.socketPath(alloc, dir, name);
             defer alloc.free(sock);
             const result = client.control(alloc, sock, &.{"quit"}, null) catch {
-                std.fs.cwd().deleteFile(sock) catch {};
+                _ = paths.removeIfStale(sock);
                 continue;
             };
             alloc.free(result.text);
@@ -1043,6 +1046,19 @@ fn runDaemon(
 }
 
 fn bindListen(alloc: std.mem.Allocator, sock_path: []const u8) !posix.fd_t {
+    // The lock first: it, not the socket file, is the mutual exclusion
+    // between daemons. Holding it, whatever sits at the socket path is
+    // stale (or a daemon older than the lock, probed below), so nothing
+    // here can leave a dead socket file behind a live daemon.
+    const lock_fd = paths.acquireLock(sock_path) catch |err| switch (err) {
+        error.WouldBlock => return error.SessionExists,
+        else => blk: {
+            std.log.warn("no session lock for {s}: {}; a busy daemon will look dead to ls", .{ sock_path, err });
+            break :blk @as(posix.fd_t, -1);
+        },
+    };
+    errdefer if (lock_fd >= 0) posix.close(lock_fd);
+
     const fd = try posix.socket(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0);
     errdefer posix.close(fd);
 
@@ -1053,7 +1069,7 @@ fn bindListen(alloc: std.mem.Allocator, sock_path: []const u8) !posix.fd_t {
 
     posix.bind(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.un)) catch |err| switch (err) {
         error.AddressInUse => {
-            // Either a live session or a stale socket file.
+            // A daemon older than the lock may still answer here.
             if (client.connect(alloc, sock_path)) |probe| {
                 posix.close(probe);
                 return error.SessionExists;
@@ -1066,8 +1082,13 @@ fn bindListen(alloc: std.mem.Allocator, sock_path: []const u8) !posix.fd_t {
     };
 
     try posix.listen(fd, 8);
+    held_lock_fd = lock_fd;
     return fd;
 }
+
+/// The lock fd bindListen took; the daemon child keeps it, `boo new`
+/// closes its copy after the fork.
+var held_lock_fd: posix.fd_t = -1;
 
 // -- Tests ----------------------------------------------------------------
 

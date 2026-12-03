@@ -3051,3 +3051,510 @@ test "plain attach replays the visible screen only, never scrollback history" {
     try client.waitFor("detached from plain");
     _ = try client.waitExit();
 }
+
+// -- Pty write deadlock (BOODEADLOCK) ---------------------------------------
+//
+// A child that writes output nonstop and never reads its input, plus a
+// flood of input, used to wedge the daemon in a blocking write to the pty
+// master while the child blocked writing to the slave: nothing drained
+// either side, the daemon stopped accepting, and `boo ls` then unlinked
+// the live socket of the frozen daemon as stale.
+
+/// Run boo with `argv` and give it `ms` milliseconds. Returns whether it
+/// exited 0 in time; a command still running is killed (it is our own
+/// child) and counts as not answering.
+fn runBounded(h: *Harness, argv: []const []const u8, ms: u64) !bool {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_abs = try std.fs.cwd().realpath(exe_path, &exe_buf);
+    var full: std.ArrayList([]const u8) = .empty;
+    defer full.deinit(h.alloc);
+    try full.append(h.alloc, exe_abs);
+    try full.appendSlice(h.alloc, argv);
+    var env = try std.process.getEnvMap(h.alloc);
+    defer env.deinit();
+    try env.put("BOO_DIR", h.dir);
+    var child = std.process.Child.init(full.items, h.alloc);
+    child.env_map = &env;
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Ignore;
+    child.stderr_behavior = .Ignore;
+    try child.spawn();
+    var waited: u64 = 0;
+    while (waited < ms) : (waited += 20) {
+        const r = posix.waitpid(child.id, posix.W.NOHANG);
+        if (r.pid == child.id) {
+            return posix.W.IFEXITED(r.status) and posix.W.EXITSTATUS(r.status) == 0;
+        }
+        std.Thread.sleep(20 * std.time.ns_per_ms);
+    }
+    posix.kill(child.id, posix.SIG.KILL) catch {};
+    _ = posix.waitpid(child.id, 0);
+    return false;
+}
+
+/// Send `bytes` to the client without ever blocking for more than `ms`
+/// in total: a client whose daemon stopped reading fills its pty and the
+/// rest is simply not sent. Returns how many bytes went out.
+fn sendBounded(c: *PtyClient, bytes: []const u8, ms: i32) !usize {
+    var sent: usize = 0;
+    var idle: i32 = 0;
+    while (sent < bytes.len and idle < ms) {
+        var pfd = [_]posix.pollfd{.{ .fd = c.master, .events = posix.POLL.OUT, .revents = 0 }};
+        const ready = try posix.poll(&pfd, 20);
+        // Keep reading the client's output so it never stalls on us.
+        _ = c.pump(0) catch {};
+        if (ready == 0) {
+            idle += 20;
+            continue;
+        }
+        const n = posix.write(c.master, bytes[sent..@min(bytes.len, sent + 512)]) catch {
+            idle += 20;
+            continue;
+        };
+        sent += n;
+        idle = 0;
+    }
+    return sent;
+}
+
+// Ends by itself once its parent (the session daemon) is gone, so a killed or
+// timed-out test run cannot leave it spinning as an orphan.
+const flooder = "stty raw -echo; p=$PPID; i=0; while kill -0 $p 2>/dev/null; do echo tick$i; i=$((i+1)); done";
+
+fn expectFlowing(c: *PtyClient) !void {
+    // Drain, then demand fresh output: a daemon that stopped reading the
+    // pty cannot deliver any.
+    var i: usize = 0;
+    while (i < 10) : (i += 1) _ = c.pump(50) catch {};
+    c.clearOutput();
+    try c.waitFor("tick");
+}
+
+test "deadlock: a wheel flood to a child that never reads leaves the daemon answering" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    var client = try PtyClient.spawn(&h, &.{ "new", "jam", "--", "sh", "-c", flooder }, 24, 80);
+    defer client.deinit();
+    try h.waitSessionUp("jam");
+    try client.waitFor("tick");
+
+    const wheel = "\x1b[<64;10;10M";
+    const flood = try alloc.alloc(u8, wheel.len * 20_000);
+    defer alloc.free(flood);
+    for (0..20_000) |i| @memcpy(flood[i * wheel.len ..][0..wheel.len], wheel);
+    // The whole flood went out: a client that sent nothing would pass vacuously.
+    try std.testing.expectEqual(flood.len, try sendBounded(&client, flood, 1500));
+
+    try expectFlowing(&client);
+    try std.testing.expect(try runBounded(&h, &.{"ls"}, 5000));
+    try std.testing.expect(try runBounded(&h, &.{ "peek", "jam" }, 5000));
+}
+
+/// Run `boo ls` and give it `ms` milliseconds. Returns whether it exited 0
+/// in time and its output names `session`; a command still running is
+/// killed (it is our own child) and counts as not listing it.
+fn lsListsWithin(h: *Harness, session: []const u8, ms: u64) !bool {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_abs = try std.fs.cwd().realpath(exe_path, &exe_buf);
+    var env = try std.process.getEnvMap(h.alloc);
+    defer env.deinit();
+    try env.put("BOO_DIR", h.dir);
+    var child = std.process.Child.init(&.{ exe_abs, "ls" }, h.alloc);
+    child.env_map = &env;
+    child.stdin_behavior = .Ignore;
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Ignore;
+    try child.spawn();
+    var waited: u64 = 0;
+    while (waited < ms) : (waited += 20) {
+        const r = posix.waitpid(child.id, posix.W.NOHANG);
+        if (r.pid == child.id) {
+            // The listing is a few lines: it fit the pipe, nothing blocks.
+            const out = try child.stdout.?.readToEndAlloc(h.alloc, 1 << 20);
+            defer h.alloc.free(out);
+            child.stdout.?.close();
+            return posix.W.IFEXITED(r.status) and posix.W.EXITSTATUS(r.status) == 0 and
+                std.mem.indexOf(u8, out, session) != null;
+        }
+        std.Thread.sleep(20 * std.time.ns_per_ms);
+    }
+    posix.kill(child.id, posix.SIG.KILL) catch {};
+    _ = posix.waitpid(child.id, 0);
+    child.stdout.?.close();
+    return false;
+}
+
+/// The highest `tickN` number in `out`, or null when there is none.
+fn lastTick(out: []const u8) ?u64 {
+    var best: ?u64 = null;
+    var i: usize = 0;
+    while (std.mem.indexOfPos(u8, out, i, "tick")) |at| {
+        var end = at + 4;
+        while (end < out.len and out[end] >= '0' and out[end] <= '9') end += 1;
+        // A number cut off by the end of the buffer is not a reading.
+        if (end < out.len and end > at + 4) {
+            const n = std.fmt.parseInt(u64, out[at + 4 .. end], 10) catch 0;
+            if (best == null or n > best.?) best = n;
+        }
+        i = at + 4;
+    }
+    return best;
+}
+
+// The shape of the 2026-12-03 freeze of a Codex seat: a child that writes
+// output nonstop and never reads its input, a scroll in the TUI's expanded
+// view sending a flood of SGR wheel reports through an attached client.
+test "deadlock: codex shape: output keeps draining, ls lists the session, the attach client is never stuck" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    var client = try PtyClient.spawn(&h, &.{ "new", "codexjam", "--", "sh", "-c", flooder }, 24, 80);
+    defer client.deinit();
+    try h.waitSessionUp("codexjam");
+    try client.waitFor("tick");
+
+    // A scroll: wheel up, a few ticks per event batch, many batches.
+    const wheel = "\x1b[<64;40;12M";
+    const flood = try alloc.alloc(u8, wheel.len * 30_000);
+    defer alloc.free(flood);
+    for (0..30_000) |i| @memcpy(flood[i * wheel.len ..][0..wheel.len], wheel);
+    try std.testing.expectEqual(flood.len, try sendBounded(&client, flood, 1500));
+
+    // The daemon keeps draining the child's output: the counter the child
+    // prints moves between two readings taken apart.
+    var i: usize = 0;
+    while (i < 10) : (i += 1) _ = client.pump(50) catch {};
+    const first = lastTick(client.output.items) orelse return error.NoTickBeforeProbe;
+    client.clearOutput();
+    i = 0;
+    while (i < 20) : (i += 1) _ = client.pump(50) catch {};
+    const second = lastTick(client.output.items) orelse return error.NoTickAfterFlood;
+    try std.testing.expect(second > first);
+
+    // The session is listed within 2 s, and answers a peek.
+    try std.testing.expect(try lsListsWithin(&h, "codexjam", 2000));
+    try std.testing.expect(try runBounded(&h, &.{ "peek", "codexjam" }, 2000));
+
+    // The attach client is not left blocked: it takes the detach key and exits.
+    try std.testing.expectEqual(@as(usize, 2), try sendBounded(&client, "\x01d", 2000));
+    try client.waitFor("detached from codexjam");
+    _ = try client.waitExit();
+}
+
+test "deadlock: queued typed input reaches the child complete and in order once it reads again" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    // The child reads nothing until the go file appears, then takes exactly
+    // as many bytes as were typed and stores them.
+    const total: usize = 150_000;
+    const out_path = try std.fmt.allocPrint(alloc, "{s}/got.txt", .{h.dir});
+    defer alloc.free(out_path);
+    const go_path = try std.fmt.allocPrint(alloc, "{s}/go", .{h.dir});
+    defer alloc.free(go_path);
+    const script = try std.fmt.allocPrint(
+        alloc,
+        "stty raw -echo; : > {s}.ready; p=$PPID; while [ ! -e {s} ] && kill -0 $p 2>/dev/null; do sleep 0.05; done; head -c {d} > {s}; while kill -0 $p 2>/dev/null; do sleep 1; done",
+        .{ go_path, go_path, total, out_path },
+    );
+    defer alloc.free(script);
+
+    var client = try PtyClient.spawn(&h, &.{ "new", "order", "--", "sh", "-c", script }, 24, 80);
+    defer client.deinit();
+    try h.waitSessionUp("order");
+    // Raw mode must be set before typing: in canonical mode the tty drops
+    // everything past its 1024-byte line limit.
+    {
+        const ready_path = try std.fmt.allocPrint(alloc, "{s}.ready", .{go_path});
+        defer alloc.free(ready_path);
+        var rd = Deadline.init(default_timeout_ms);
+        while (std.fs.cwd().access(ready_path, .{})) |_| break else |_| {
+            _ = client.pump(50) catch {};
+            try rd.tick("the child never set raw mode");
+        }
+    }
+
+    // Numbered tokens, so a lost, repeated or swapped run shows up. No
+    // control bytes: the client reads these as typed text.
+    const typed = try alloc.alloc(u8, total);
+    defer alloc.free(typed);
+    var at: usize = 0;
+    var n: usize = 0;
+    while (at < total) : (n += 1) {
+        var tok: [9]u8 = undefined;
+        _ = std.fmt.bufPrint(&tok, "{d:0>8},", .{n}) catch unreachable;
+        const take = @min(tok.len, total - at);
+        @memcpy(typed[at..][0..take], tok[0..take]);
+        at += take;
+    }
+    // Far more than a tty input buffer holds: the daemon has to queue it.
+    try std.testing.expectEqual(total, try sendBounded(&client, typed, 3000));
+
+    try std.fs.cwd().writeFile(.{ .sub_path = go_path, .data = "go" });
+    var deadline = Deadline.init(default_timeout_ms);
+    while (true) {
+        const got = std.fs.cwd().readFileAlloc(alloc, out_path, 1 << 20) catch "";
+        defer if (got.len > 0) alloc.free(got);
+        if (got.len == total) {
+            try std.testing.expect(std.mem.eql(u8, got, typed));
+            break;
+        }
+        _ = client.pump(50) catch {};
+        deadline.tick("the queued input never arrived complete") catch |e| {
+            std.debug.print("order test: got {d} of {d} bytes, common prefix {d}\n", .{ got.len, total, std.mem.indexOfDiff(u8, got, typed) orelse got.len });
+            return e;
+        };
+    }
+}
+
+test "deadlock: typed input to a child that never reads is queued in order and the daemon stays up" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    var client = try PtyClient.spawn(&h, &.{ "new", "jam2", "--", "sh", "-c", flooder }, 24, 80);
+    defer client.deinit();
+    try h.waitSessionUp("jam2");
+    try client.waitFor("tick");
+
+    const typed = try alloc.alloc(u8, 100_000);
+    defer alloc.free(typed);
+    @memset(typed, 'k');
+    try std.testing.expectEqual(typed.len, try sendBounded(&client, typed, 1500));
+
+    try expectFlowing(&client);
+    try std.testing.expect(try runBounded(&h, &.{"ls"}, 5000));
+}
+
+test "deadlock: a daemon that is only busy keeps its socket when ls finds the backlog full" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    // The child's parent is the daemon: learn its pid from the screen.
+    try h.startDetached("busy", &.{ "sh", "-c", "echo daemon=$PPID; exec sleep 120" });
+    var pid: posix.pid_t = 0;
+    var deadline = Deadline.init(default_timeout_ms);
+    while (pid == 0) {
+        const r = try h.run(&.{ "peek", "busy" });
+        defer alloc.free(r.stdout);
+        defer alloc.free(r.stderr);
+        if (std.mem.indexOf(u8, r.stdout, "daemon=")) |at| {
+            const rest = r.stdout[at + 7 ..];
+            const end = std.mem.indexOfAny(u8, rest, "\r\n ") orelse rest.len;
+            pid = std.fmt.parseInt(posix.pid_t, rest[0..end], 10) catch 0;
+        }
+        if (pid == 0) try deadline.tick("daemon pid never printed");
+    }
+    const sock = try std.fmt.allocPrint(alloc, "{s}/busy.sock", .{h.dir});
+    defer alloc.free(sock);
+
+    // Freeze the daemon, then fill its listen backlog so connects refuse.
+    try posix.kill(pid, posix.SIG.STOP);
+    defer posix.kill(pid, posix.SIG.CONT) catch {};
+    var held: std.ArrayList(std.net.Stream) = .empty;
+    defer {
+        for (held.items) |s| s.close();
+        held.deinit(alloc);
+    }
+    for (0..40) |_| {
+        const s = std.net.connectUnixSocket(sock) catch break;
+        try held.append(alloc, s);
+    }
+
+    // Whatever ls does with a frozen daemon, it must not unlink the socket.
+    _ = try runBounded(&h, &.{"ls"}, 2000);
+    _ = try runBounded(&h, &.{ "kill", "--all" }, 2000);
+    try std.fs.cwd().access(sock, .{});
+
+    // Thawed, the same session answers again.
+    try posix.kill(pid, posix.SIG.CONT);
+    for (held.items) |s| s.close();
+    held.clearRetainingCapacity();
+    try std.testing.expect(try runBounded(&h, &.{ "peek", "busy" }, 5000));
+}
+
+test "deadlock: a daemon binds its socket again when the file disappears" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    try h.startDetached("gone", &.{ "sh", "-c", "exec sleep 120" });
+    const sock = try std.fmt.allocPrint(alloc, "{s}/gone.sock", .{h.dir});
+    defer alloc.free(sock);
+    try std.fs.cwd().deleteFile(sock);
+
+    var deadline = Deadline.init(default_timeout_ms);
+    while (!try runBounded(&h, &.{ "peek", "gone" }, 3000)) {
+        try deadline.tick("socket never came back");
+    }
+    // And it is listed again.
+    const r = try h.run(&.{"ls"});
+    defer alloc.free(r.stdout);
+    defer alloc.free(r.stderr);
+    try std.testing.expect(std.mem.indexOf(u8, r.stdout, "gone") != null);
+}
+
+test "deadlock: a dead daemon's stale socket is still cleaned up" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    try h.startDetached("dead", &.{ "sh", "-c", "echo daemon=$PPID; exec sleep 120" });
+    var pid: posix.pid_t = 0;
+    var deadline = Deadline.init(default_timeout_ms);
+    while (pid == 0) {
+        const r = try h.run(&.{ "peek", "dead" });
+        defer alloc.free(r.stdout);
+        defer alloc.free(r.stderr);
+        if (std.mem.indexOf(u8, r.stdout, "daemon=")) |at| {
+            const rest = r.stdout[at + 7 ..];
+            const end = std.mem.indexOfAny(u8, rest, "\r\n ") orelse rest.len;
+            pid = std.fmt.parseInt(posix.pid_t, rest[0..end], 10) catch 0;
+        }
+        if (pid == 0) try deadline.tick("daemon pid never printed");
+    }
+    const sock = try std.fmt.allocPrint(alloc, "{s}/dead.sock", .{h.dir});
+    defer alloc.free(sock);
+    try posix.kill(pid, posix.SIG.KILL);
+
+    deadline = Deadline.init(default_timeout_ms);
+    while (true) {
+        _ = try runBounded(&h, &.{"ls"}, 3000);
+        if (std.fs.cwd().access(sock, .{})) |_| {
+            try deadline.tick("stale socket never removed");
+        } else |_| break;
+    }
+}
+
+/// The pid of the daemon of `name`: the child prints its parent.
+fn daemonPid(h: *Harness, name: []const u8) !posix.pid_t {
+    const alloc = h.alloc;
+    var deadline = Deadline.init(default_timeout_ms);
+    while (true) {
+        const r = try h.run(&.{ "peek", name });
+        defer alloc.free(r.stdout);
+        defer alloc.free(r.stderr);
+        if (std.mem.indexOf(u8, r.stdout, "daemon=")) |at| {
+            const rest = r.stdout[at + 7 ..];
+            const end = std.mem.indexOfAny(u8, rest, "\r\n ") orelse rest.len;
+            if (std.fmt.parseInt(posix.pid_t, rest[0..end], 10)) |pid| return pid else |_| {}
+        }
+        try deadline.tick("daemon pid never printed");
+    }
+}
+
+test "deadlock: boo new over a live daemon whose socket is gone fails without leaving a dead socket, and the daemon binds again" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    try h.startDetached("orph", &.{ "sh", "-c", "echo daemon=$PPID; exec sleep 120" });
+    const pid = try daemonPid(&h, "orph");
+    const sock = try std.fmt.allocPrint(alloc, "{s}/orph.sock", .{h.dir});
+    defer alloc.free(sock);
+
+    // The daemon is stopped, so it cannot re-bind before the new process runs.
+    try posix.kill(pid, posix.SIG.STOP);
+    defer posix.kill(pid, posix.SIG.CONT) catch {};
+    try std.fs.cwd().deleteFile(sock);
+    try std.testing.expect(!try runBounded(&h, &.{ "new", "orph", "-d", "--", "sleep", "5" }, 5000));
+    // The refused newcomer left no socket file behind.
+    try std.testing.expectError(error.FileNotFound, std.fs.cwd().access(sock, .{}));
+
+    try posix.kill(pid, posix.SIG.CONT);
+    var deadline = Deadline.init(default_timeout_ms);
+    while (!try runBounded(&h, &.{ "peek", "orph" }, 3000)) {
+        try deadline.tick("the live daemon never bound its socket again");
+    }
+}
+
+test "deadlock: a socket file replaced by something else is replaced by the daemon's own again" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    try h.startDetached("swap", &.{ "sh", "-c", "exec sleep 120" });
+    const sock = try std.fmt.allocPrint(alloc, "{s}/swap.sock", .{h.dir});
+    defer alloc.free(sock);
+    // Let the daemon note which socket is its own, then swap it out.
+    std.Thread.sleep(2500 * std.time.ns_per_ms);
+    try std.fs.cwd().deleteFile(sock);
+    try std.fs.cwd().writeFile(.{ .sub_path = sock, .data = "not a socket" });
+
+    var deadline = Deadline.init(default_timeout_ms);
+    while (!try runBounded(&h, &.{ "peek", "swap" }, 3000)) {
+        try deadline.tick("the daemon never replaced the foreign file");
+    }
+}
+
+test "deadlock: typed input past the cap is refused visibly, not silently" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    var client = try PtyClient.spawn(&h, &.{ "new", "cap", "--", "sh", "-c", flooder }, 24, 80);
+    defer client.deinit();
+    try h.waitSessionUp("cap");
+    try client.waitFor("tick");
+
+    const typed = try alloc.alloc(u8, 3 * 1024 * 1024);
+    defer alloc.free(typed);
+    @memset(typed, 'k');
+    try std.testing.expectEqual(typed.len, try sendBounded(&client, typed, 4000));
+    try client.waitFor("pane is not reading input");
+    try std.testing.expect(try runBounded(&h, &.{"ls"}, 5000));
+}
+
+/// Cumulative CPU time of `pid` in milliseconds, from `ps -o time=`
+/// (`[h:]m:ss.cc`).
+fn cpuMs(alloc: std.mem.Allocator, pid: posix.pid_t) !u64 {
+    var pidbuf: [16]u8 = undefined;
+    const pid_s = try std.fmt.bufPrint(&pidbuf, "{d}", .{pid});
+    const r = try std.process.Child.run(.{ .allocator = alloc, .argv = &.{ "ps", "-o", "time=", "-p", pid_s } });
+    defer alloc.free(r.stdout);
+    defer alloc.free(r.stderr);
+    const text = std.mem.trim(u8, r.stdout, " \n");
+    var total: f64 = 0;
+    var it = std.mem.splitScalar(u8, text, ':');
+    while (it.next()) |part| total = total * 60 + try std.fmt.parseFloat(f64, part);
+    return @intFromFloat(total * 1000);
+}
+
+// The jam leaves input queued and the master unwritable. The daemon asks
+// poll for POLLOUT while input waits; a loop that kept polling a master
+// that reports writable and then answers EAGAIN would burn a core here.
+test "deadlock: a daemon with input queued for a child that never reads sleeps instead of spinning" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    var client = try PtyClient.spawn(&h, &.{ "new", "spin", "--", "sh", "-c", "echo daemon=$PPID; stty raw -echo; exec sleep 120" }, 24, 80);
+    defer client.deinit();
+    try h.waitSessionUp("spin");
+    try client.waitFor("daemon=");
+    const at = std.mem.indexOf(u8, client.output.items, "daemon=").? + 7;
+    const rest = client.output.items[at..];
+    const end = std.mem.indexOfAny(u8, rest, "\r\n ") orelse return error.NoDaemonPid;
+    const pid = try std.fmt.parseInt(posix.pid_t, rest[0..end], 10);
+
+    const typed = try alloc.alloc(u8, 200 * 1024);
+    defer alloc.free(typed);
+    @memset(typed, 'k');
+    try std.testing.expectEqual(typed.len, try sendBounded(&client, typed, 3000));
+    // Let the daemon take everything and settle, then hold the jam.
+    var i: usize = 0;
+    while (i < 10) : (i += 1) _ = client.pump(50) catch {};
+
+    const before = try cpuMs(alloc, pid);
+    var held: usize = 0;
+    while (held < 20) : (held += 1) _ = client.pump(50) catch {};
+    const burned = (try cpuMs(alloc, pid)) - before;
+    std.debug.print("spin test: daemon cpu over 1 s of jam: {d} ms\n", .{burned});
+    // A spinning daemon burns about 1000 ms in 1 s; an idle one a few.
+    try std.testing.expect(burned < 250);
+}

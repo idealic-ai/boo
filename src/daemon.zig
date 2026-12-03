@@ -142,6 +142,11 @@ pub const Daemon = struct {
 
     conns: std.ArrayList(*Conn) = .empty,
     key_parser: keys.Parser = .{},
+    next_rebind_check_ms: i64 = 0,
+    last_refuse_note_ms: i64 = 0,
+    refused_unreported: usize = 0,
+    bound_ino: u64 = 0,
+    rebind_failed: bool = false,
 
     /// Owned replacements for opts.name and opts.socket_path after a
     /// rename; the startup values are borrowed from the caller.
@@ -231,6 +236,51 @@ pub const Daemon = struct {
         std.fs.cwd().deleteFile(self.opts.socket_path) catch {};
     }
 
+    /// Something (another process's idea of "stale", a tmp cleaner)
+    /// removed or replaced the socket file while this daemon lives: bind
+    /// a fresh socket at the same path so the session is reachable again.
+    /// This daemon holds the session's lock, so the name is its own and
+    /// whatever sits at the path is not a live owner. Checked once a
+    /// second by identity (inode), not mere existence; after a failure it
+    /// backs off to once every 30 s and logs once.
+    fn rebindIfMissing(self: *Daemon) void {
+        if (self.opts.listen_fd < 0) return;
+        const now = std.time.milliTimestamp();
+        if (now < self.next_rebind_check_ms) return;
+        self.next_rebind_check_ms = now + 1000;
+        const st = std.fs.cwd().statFile(self.opts.socket_path) catch |err| {
+            if (err != error.FileNotFound) return;
+            return self.rebind(now);
+        };
+        if (self.bound_ino == 0) {
+            // First look: whatever is there now is what startup bound.
+            self.bound_ino = st.inode;
+            return;
+        }
+        if (st.inode != self.bound_ino) self.rebind(now);
+    }
+
+    fn rebind(self: *Daemon, now: i64) void {
+        // Clear whatever replaced the socket; the lock says it is not a daemon.
+        std.fs.cwd().deleteFile(self.opts.socket_path) catch {};
+        const fd = paths.bindUnix(self.opts.socket_path) catch |e| {
+            if (!self.rebind_failed) log.warn("rebind of {s} failed: {}", .{ self.opts.socket_path, e });
+            self.rebind_failed = true;
+            self.next_rebind_check_ms = now + 30_000;
+            return;
+        };
+        posix.close(self.opts.listen_fd);
+        self.opts.listen_fd = fd;
+        self.rebind_failed = false;
+        // A failed stat leaves 0: the next look learns the inode afresh
+        // instead of rebinding against a stale one every second.
+        self.bound_ino = (std.fs.cwd().statFile(self.opts.socket_path) catch {
+            self.bound_ino = 0;
+            return;
+        }).inode;
+        log.warn("socket {s} was removed or replaced; bound again", .{self.opts.socket_path});
+    }
+
     fn loop(self: *Daemon) !void {
         var fds: std.ArrayList(posix.pollfd) = .empty;
         defer fds.deinit(self.alloc);
@@ -274,12 +324,20 @@ pub const Daemon = struct {
             }
             if (self.liveWindow()) |w| {
                 if (w.pty_fd >= 0) {
-                    try fds.append(self.alloc, .{ .fd = w.pty_fd, .events = posix.POLL.IN, .revents = 0 });
+                    // POLLOUT while input waits: the master is
+                    // non-blocking, and a child busy writing output must
+                    // not stall this loop by not reading its input.
+                    var wev: i16 = posix.POLL.IN;
+                    if (w.hasPendingInput()) wev |= posix.POLL.OUT;
+                    try fds.append(self.alloc, .{ .fd = w.pty_fd, .events = wev, .revents = 0 });
                     try refs.append(self.alloc, .{ .window = w });
                 }
             }
 
-            _ = try posix.poll(fds.items, -1);
+            // A bounded wait so a socket file that went missing is
+            // noticed and bound again (see `rebindIfMissing`).
+            _ = try posix.poll(fds.items, 2000);
+            self.rebindIfMissing();
 
             for (fds.items, refs.items) |pfd, ref| {
                 if (pfd.revents == 0) continue;
@@ -296,7 +354,12 @@ pub const Daemon = struct {
                             self.serviceConn(c, &buf);
                         }
                     },
-                    .window => |w| self.serviceWindow(w, &buf),
+                    .window => |w| {
+                        if ((pfd.revents & posix.POLL.OUT) != 0) w.flushInput();
+                        if ((pfd.revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) != 0) {
+                            self.serviceWindow(w, &buf);
+                        }
+                    },
                 }
                 if (self.quitting) break;
             }
@@ -460,7 +523,24 @@ pub const Daemon = struct {
         if (!conn.attached) return;
         switch (cmd) {
             .forward => |bytes| if (self.liveWindow()) |w| {
-                w.writeInput(bytes) catch {};
+                const refused = w.queueInput(bytes) catch |err| blk: {
+                    // Not the cap: the window is gone or the master failed.
+                    // Never silent: log it and tell the user.
+                    log.warn("input not delivered: {}", .{err});
+                    self.message(conn, "input not delivered: {s}", .{@errorName(err)});
+                    break :blk 0;
+                };
+                if (refused > 0) {
+                    // One notice a second, with the bytes refused since the last.
+                    self.refused_unreported += refused;
+                    const now = std.time.milliTimestamp();
+                    if (now - self.last_refuse_note_ms >= 1000) {
+                        log.warn("input queue full: {d} bytes not sent", .{self.refused_unreported});
+                        self.message(conn, "pane is not reading input - {d} bytes not sent", .{self.refused_unreported});
+                        self.refused_unreported = 0;
+                        self.last_refuse_note_ms = now;
+                    }
+                }
             },
             .detach => |byte| self.detachConn(
                 conn,
@@ -492,8 +572,12 @@ pub const Daemon = struct {
                 return;
             }
             if (self.liveWindow()) |w| {
-                w.writeInput(argv[1]) catch {
-                    conn.send(.err, "window write failed");
+                w.writeInput(argv[1]) catch |err| {
+                    log.warn("send: input not delivered: {}", .{err});
+                    conn.send(.err, if (err == error.InputQueueFull)
+                        "pane is not reading input"
+                    else
+                        "window write failed");
                     return;
                 };
                 self.last_activity_ms = now;
@@ -644,6 +728,15 @@ pub const Daemon = struct {
             conn.send(.err, "rename failed");
             return;
         };
+        // The lock follows the socket; if it cannot, put the socket back
+        // so the name and the lock never disagree.
+        if (!paths.renameLock(self.opts.socket_path, new_path)) {
+            std.fs.cwd().rename(new_path, self.opts.socket_path) catch {};
+            self.alloc.free(new_path);
+            self.alloc.free(new_owned_name);
+            conn.send(.err, "rename failed (lock)");
+            return;
+        }
 
         if (self.owned_name) |n| self.alloc.free(n);
         if (self.owned_socket_path) |p| self.alloc.free(p);
@@ -657,6 +750,8 @@ pub const Daemon = struct {
 
     fn serviceWindow(self: *Daemon, win: *Window, buf: []u8) void {
         const n = posix.read(win.pty_fd, buf) catch |err| n: {
+            // Non-blocking master: nothing to read right now.
+            if (err == error.WouldBlock) return;
             // EIO means the slave side is fully closed: window is done.
             if (err != error.InputOutput) {
                 log.warn("window read error: {}", .{err});
