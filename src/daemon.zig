@@ -272,7 +272,12 @@ pub const Daemon = struct {
         posix.close(self.opts.listen_fd);
         self.opts.listen_fd = fd;
         self.rebind_failed = false;
-        self.bound_ino = (std.fs.cwd().statFile(self.opts.socket_path) catch return).inode;
+        // A failed stat leaves 0: the next look learns the inode afresh
+        // instead of rebinding against a stale one every second.
+        self.bound_ino = (std.fs.cwd().statFile(self.opts.socket_path) catch {
+            self.bound_ino = 0;
+            return;
+        }).inode;
         log.warn("socket {s} was removed or replaced; bound again", .{self.opts.socket_path});
     }
 
@@ -518,7 +523,13 @@ pub const Daemon = struct {
         if (!conn.attached) return;
         switch (cmd) {
             .forward => |bytes| if (self.liveWindow()) |w| {
-                const refused = w.queueInput(bytes) catch 0;
+                const refused = w.queueInput(bytes) catch |err| blk: {
+                    // Not the cap: the window is gone or the master failed.
+                    // Never silent: log it and tell the user.
+                    log.warn("input not delivered: {}", .{err});
+                    self.message(conn, "input not delivered: {s}", .{@errorName(err)});
+                    break :blk 0;
+                };
                 if (refused > 0) {
                     // One notice a second, with the bytes refused since the last.
                     self.refused_unreported += refused;
@@ -561,8 +572,12 @@ pub const Daemon = struct {
                 return;
             }
             if (self.liveWindow()) |w| {
-                w.writeInput(argv[1]) catch {
-                    conn.send(.err, "window write failed");
+                w.writeInput(argv[1]) catch |err| {
+                    log.warn("send: input not delivered: {}", .{err});
+                    conn.send(.err, if (err == error.InputQueueFull)
+                        "pane is not reading input"
+                    else
+                        "window write failed");
                     return;
                 };
                 self.last_activity_ms = now;

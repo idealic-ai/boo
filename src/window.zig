@@ -74,6 +74,12 @@ pub const Window = struct {
     /// The unsent queue may hold a wheel report (set when a chunk with
     /// `ESC [ <` is queued): keeps the cap path from scanning needlessly.
     maybe_wheel: bool = false,
+    /// Set by a refusal: every chunk is refused until the unsent queue
+    /// has drained to `refuse_resume_at`, so what the child finally reads
+    /// is the typed stream up to one point and then the stream from a
+    /// later one, never the stream with holes (a paste's end without its
+    /// middle).
+    refusing: bool = false,
 
     term: vt.Terminal,
     stream: Stream,
@@ -83,6 +89,8 @@ pub const Window = struct {
     /// that reads nothing for this long is not coming back).
     pub const max_pending_input: usize = 1 << 20;
     /// Unsent bytes beyond which wheel events are coalesced.
+    /// A refusing queue accepts input again once it is this small.
+    pub const refuse_resume_at: usize = max_pending_input / 2;
     pub const wheel_trim_threshold: usize = 256;
     /// Net wheel steps per axis kept in the unsent queue (events that
     /// cancel are always dropped; this caps only a one-way surplus).
@@ -262,7 +270,12 @@ pub const Window = struct {
     /// are dropped first (from the queue, then from `bytes`), and only if
     /// `bytes` still do not fit is the whole chunk refused (never a part
     /// of it, which could cut an escape sequence in half). The caller
-    /// must tell the user; nothing here is silent.
+    /// must tell the user; nothing here is silent. A refusal also latches:
+    /// until the unsent queue drains to `refuse_resume_at` every chunk is
+    /// refused too, so the child reads a contiguous prefix of what was
+    /// typed and then a contiguous later part, with one gap that is
+    /// reported (a smaller chunk is never let through the gap). The
+    /// count returned is the length of `bytes`, wheel trimming or not.
     pub fn queueInput(self: *Window, bytes: []const u8) !usize {
         if (self.pty_fd < 0) return error.WindowDead;
         // Fast path: nothing waiting, so write straight through and
@@ -270,6 +283,7 @@ pub const Window = struct {
         var rest = bytes;
         if (self.pending_in.items.len == self.pending_head) {
             self.resetPending();
+            self.refusing = false;
             while (rest.len > 0) {
                 const n = posix.write(self.pty_fd, rest) catch |err| switch (err) {
                     error.WouldBlock => break,
@@ -281,6 +295,10 @@ pub const Window = struct {
         if (rest.len == 0) return 0;
 
         const unsent = self.pending_in.items.len - self.pending_head;
+        if (self.refusing) {
+            if (unsent > refuse_resume_at) return bytes.len;
+            self.refusing = false;
+        }
         if (unsent + rest.len > max_pending_input) {
             // Wheel reports first: they are only a scroll position. Scan
             // only what could hold one (a full queue of typed bytes must
@@ -302,7 +320,8 @@ pub const Window = struct {
                 // half an escape sequence (a key or wheel report such as
                 // ESC [ < 64 ; 1) in the child's input, which the child
                 // would read as the start of the next thing typed.
-                return rest.len;
+                self.refusing = true;
+                return bytes.len;
             }
             try self.pending_in.appendSlice(self.alloc, rest);
             if (std.mem.indexOf(u8, rest, "\x1b[<") != null) self.maybe_wheel = true;
@@ -325,6 +344,7 @@ pub const Window = struct {
     fn resetPending(self: *Window) void {
         self.pending_head = 0;
         self.maybe_wheel = false;
+        self.refusing = false;
         if (self.pending_in.capacity > 64 * 1024) {
             self.pending_in.clearAndFree(self.alloc);
         } else {
@@ -1087,6 +1107,38 @@ test "a net scroll survives wheel trimming in its own direction, capped" {
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, queued, "\x1b[<65;10;20M"));
 }
 
+test "after a refusal every chunk is refused until the queue drains to half, so the stream has no holes" {
+    const alloc = std.testing.allocator;
+    var read_fd: posix.fd_t = undefined;
+    var win = try nonblockingPipeWindow(alloc, &read_fd);
+    defer posix.close(read_fd);
+    defer posix.close(win.pty_fd);
+    defer win.term.deinit(alloc);
+    defer win.pending_in.deinit(alloc);
+
+    var chunk: [4000]u8 = undefined; // does not divide the cap: room is left
+    @memset(&chunk, 'k');
+    var refused: usize = 0;
+    var n: usize = 0;
+    while (refused == 0) : (n += 1) {
+        refused = try win.queueInput(&chunk);
+        if (n > 1024) return error.NeverReachedCap;
+    }
+    // Room for a small chunk remains (the queue stops short of the cap),
+    // yet it is refused: letting it in would leave a hole before it.
+    const unsent = win.pending_in.items.len - win.pending_head;
+    try std.testing.expect(Window.max_pending_input - unsent >= 1);
+    try std.testing.expectEqual(@as(usize, 1), try win.queueInput("z"));
+    try std.testing.expectEqual(unsent, win.pending_in.items.len - win.pending_head);
+    // Drained above half: still refusing.
+    win.pending_head += unsent - Window.refuse_resume_at - 1;
+    try std.testing.expectEqual(@as(usize, 1), try win.queueInput("z"));
+    // Drained to half: accepted again, and nothing is lost after it.
+    win.pending_head += 1;
+    try std.testing.expectEqual(@as(usize, 0), try win.queueInput("z"));
+    try std.testing.expectEqual(@as(u8, 'z'), win.pending_in.items[win.pending_in.items.len - 1]);
+}
+
 test "at the cap wheel reports go first, then the newest typed bytes are refused and counted" {
     const alloc = std.testing.allocator;
     var read_fd: posix.fd_t = undefined;
@@ -1148,9 +1200,10 @@ test "at the cap a chunk that does not fit is refused whole, never cut inside an
     try std.testing.expectEqual("ab\x1b[1;5A".len, try win.queueInput("ab\x1b[1;5A"));
     try std.testing.expectEqual(Window.max_pending_input - 3, win.pending_in.items.len - win.pending_head);
 
-    // A chunk that fits still goes in whole.
-    try std.testing.expectEqual(@as(usize, 0), try win.queueInput("abc"));
-    try std.testing.expectEqual(Window.max_pending_input, win.pending_in.items.len - win.pending_head);
+    // A chunk that would fit is refused too while the queue is full: the
+    // refusal latches (see `refusing`), so no hole opens in the stream.
+    try std.testing.expectEqual(@as(usize, 3), try win.queueInput("abc"));
+    try std.testing.expectEqual(Window.max_pending_input - 3, win.pending_in.items.len - win.pending_head);
 }
 
 test "at the cap queued wheel reports are dropped to make room for typed bytes" {

@@ -3144,7 +3144,8 @@ test "deadlock: a wheel flood to a child that never reads leaves the daemon answ
     const flood = try alloc.alloc(u8, wheel.len * 20_000);
     defer alloc.free(flood);
     for (0..20_000) |i| @memcpy(flood[i * wheel.len ..][0..wheel.len], wheel);
-    _ = try sendBounded(&client, flood, 1500);
+    // The whole flood went out: a client that sent nothing would pass vacuously.
+    try std.testing.expectEqual(flood.len, try sendBounded(&client, flood, 1500));
 
     try expectFlowing(&client);
     try std.testing.expect(try runBounded(&h, &.{"ls"}, 5000));
@@ -3220,7 +3221,7 @@ test "deadlock: codex shape: output keeps draining, ls lists the session, the at
     const flood = try alloc.alloc(u8, wheel.len * 30_000);
     defer alloc.free(flood);
     for (0..30_000) |i| @memcpy(flood[i * wheel.len ..][0..wheel.len], wheel);
-    _ = try sendBounded(&client, flood, 1500);
+    try std.testing.expectEqual(flood.len, try sendBounded(&client, flood, 1500));
 
     // The daemon keeps draining the child's output: the counter the child
     // prints moves between two readings taken apart.
@@ -3323,7 +3324,7 @@ test "deadlock: typed input to a child that never reads is queued in order and t
     const typed = try alloc.alloc(u8, 100_000);
     defer alloc.free(typed);
     @memset(typed, 'k');
-    _ = try sendBounded(&client, typed, 1500);
+    try std.testing.expectEqual(typed.len, try sendBounded(&client, typed, 1500));
 
     try expectFlowing(&client);
     try std.testing.expect(try runBounded(&h, &.{"ls"}, 5000));
@@ -3504,7 +3505,56 @@ test "deadlock: typed input past the cap is refused visibly, not silently" {
     const typed = try alloc.alloc(u8, 3 * 1024 * 1024);
     defer alloc.free(typed);
     @memset(typed, 'k');
-    _ = try sendBounded(&client, typed, 4000);
+    try std.testing.expectEqual(typed.len, try sendBounded(&client, typed, 4000));
     try client.waitFor("pane is not reading input");
     try std.testing.expect(try runBounded(&h, &.{"ls"}, 5000));
+}
+
+/// Cumulative CPU time of `pid` in milliseconds, from `ps -o time=`
+/// (`[h:]m:ss.cc`).
+fn cpuMs(alloc: std.mem.Allocator, pid: posix.pid_t) !u64 {
+    var pidbuf: [16]u8 = undefined;
+    const pid_s = try std.fmt.bufPrint(&pidbuf, "{d}", .{pid});
+    const r = try std.process.Child.run(.{ .allocator = alloc, .argv = &.{ "ps", "-o", "time=", "-p", pid_s } });
+    defer alloc.free(r.stdout);
+    defer alloc.free(r.stderr);
+    const text = std.mem.trim(u8, r.stdout, " \n");
+    var total: f64 = 0;
+    var it = std.mem.splitScalar(u8, text, ':');
+    while (it.next()) |part| total = total * 60 + try std.fmt.parseFloat(f64, part);
+    return @intFromFloat(total * 1000);
+}
+
+// The jam leaves input queued and the master unwritable. The daemon asks
+// poll for POLLOUT while input waits; a loop that kept polling a master
+// that reports writable and then answers EAGAIN would burn a core here.
+test "deadlock: a daemon with input queued for a child that never reads sleeps instead of spinning" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc);
+    defer h.deinit();
+
+    var client = try PtyClient.spawn(&h, &.{ "new", "spin", "--", "sh", "-c", "echo daemon=$PPID; stty raw -echo; exec sleep 120" }, 24, 80);
+    defer client.deinit();
+    try h.waitSessionUp("spin");
+    try client.waitFor("daemon=");
+    const at = std.mem.indexOf(u8, client.output.items, "daemon=").? + 7;
+    const rest = client.output.items[at..];
+    const end = std.mem.indexOfAny(u8, rest, "\r\n ") orelse return error.NoDaemonPid;
+    const pid = try std.fmt.parseInt(posix.pid_t, rest[0..end], 10);
+
+    const typed = try alloc.alloc(u8, 200 * 1024);
+    defer alloc.free(typed);
+    @memset(typed, 'k');
+    try std.testing.expectEqual(typed.len, try sendBounded(&client, typed, 3000));
+    // Let the daemon take everything and settle, then hold the jam.
+    var i: usize = 0;
+    while (i < 10) : (i += 1) _ = client.pump(50) catch {};
+
+    const before = try cpuMs(alloc, pid);
+    var held: usize = 0;
+    while (held < 20) : (held += 1) _ = client.pump(50) catch {};
+    const burned = (try cpuMs(alloc, pid)) - before;
+    std.debug.print("spin test: daemon cpu over 1 s of jam: {d} ms\n", .{burned});
+    // A spinning daemon burns about 1000 ms in 1 s; an idle one a few.
+    try std.testing.expect(burned < 250);
 }
