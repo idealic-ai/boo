@@ -152,7 +152,10 @@ pub fn listSessions(alloc: std.mem.Allocator, dir_path: []const u8) ![][]u8 {
 /// daemon holds an exclusive flock on it for its whole life, so the lock
 /// says "a daemon is alive" even when its socket refuses connections
 /// (a full backlog) or is gone. The kernel drops the lock when the
-/// daemon dies, however it dies.
+/// daemon dies, however it dies. A lock file is never unlinked (a daemon
+/// that dies leaves its 0-byte `<name>.lock` behind and the next daemon of
+/// that name reuses it), so one remains for every session name ever used;
+/// they are harmless, and `ls` lists only `.sock` files.
 pub fn lockPath(buf: []u8, sock: []const u8) ?[]const u8 {
     const stem = if (std.mem.endsWith(u8, sock, ".sock")) sock[0 .. sock.len - 5] else sock;
     return std.fmt.bufPrint(buf, "{s}.lock", .{stem}) catch null;

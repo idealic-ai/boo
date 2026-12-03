@@ -260,8 +260,9 @@ pub const Window = struct {
     /// Never blocks. Returns how many bytes were REFUSED because the
     /// unsent queue is at `max_pending_input`: then mouse-wheel reports
     /// are dropped first (from the queue, then from `bytes`), and only if
-    /// typed bytes still do not fit are the newest of them refused. The
-    /// caller must tell the user; nothing here is silent.
+    /// `bytes` still do not fit is the whole chunk refused (never a part
+    /// of it, which could cut an escape sequence in half). The caller
+    /// must tell the user; nothing here is silent.
     pub fn queueInput(self: *Window, bytes: []const u8) !usize {
         if (self.pty_fd < 0) return error.WindowDead;
         // Fast path: nothing waiting, so write straight through and
@@ -279,7 +280,6 @@ pub const Window = struct {
         }
         if (rest.len == 0) return 0;
 
-        var refused: usize = 0;
         const unsent = self.pending_in.items.len - self.pending_head;
         if (unsent + rest.len > max_pending_input) {
             // Wheel reports first: they are only a scroll position. Scan
@@ -298,13 +298,15 @@ pub const Window = struct {
                 rest = tmp.items;
             }
             if (unsent2 + rest.len > max_pending_input) {
-                const room = max_pending_input -| unsent2;
-                refused = rest.len - room;
-                rest = rest[0..room];
+                // Refuse the whole chunk. Cutting it to fit could leave
+                // half an escape sequence (a key or wheel report such as
+                // ESC [ < 64 ; 1) in the child's input, which the child
+                // would read as the start of the next thing typed.
+                return rest.len;
             }
             try self.pending_in.appendSlice(self.alloc, rest);
             if (std.mem.indexOf(u8, rest, "\x1b[<") != null) self.maybe_wheel = true;
-            return refused;
+            return 0;
         }
         try self.pending_in.appendSlice(self.alloc, rest);
         if (std.mem.indexOf(u8, rest, "\x1b[<") != null) self.maybe_wheel = true;
@@ -1104,13 +1106,51 @@ test "at the cap wheel reports go first, then the newest typed bytes are refused
         queued_total += chunk.len - refused;
         if (queued_total > 4 * Window.max_pending_input) return error.NeverReachedCap;
     }
-    try std.testing.expect(refused > 0);
-    try std.testing.expectEqual(Window.max_pending_input, win.pending_in.items.len - win.pending_head);
-    // A further typed byte is refused, visibly (counted), never silently.
+    try std.testing.expectEqual(chunk.len, refused);
+    // A chunk that does not fit is refused whole: the queue stops short of
+    // the cap by less than one chunk, never more than the cap.
+    const unsent = win.pending_in.items.len - win.pending_head;
+    try std.testing.expect(unsent <= Window.max_pending_input);
+    try std.testing.expect(Window.max_pending_input - unsent < chunk.len);
+    // Whatever still fits is taken, and what does not is refused, visibly (counted).
+    const room = Window.max_pending_input - unsent;
+    var one_more: [4096]u8 = undefined;
+    @memset(&one_more, 'z');
+    try std.testing.expectEqual(@as(usize, 0), try win.queueInput(one_more[0..room]));
     try std.testing.expectEqual(@as(usize, 1), try win.queueInput("z"));
     try std.testing.expectError(error.InputQueueFull, win.writeInput("z"));
     // The queue keeps its own bytes: nothing already accepted was lost.
-    try std.testing.expect(std.mem.indexOfScalar(u8, win.pending_in.items[win.pending_head..], 'z') == null);
+    try std.testing.expectEqual(room, std.mem.count(u8, win.pending_in.items[win.pending_head..], "z"));
+}
+
+test "at the cap a chunk that does not fit is refused whole, never cut inside an escape sequence" {
+    const alloc = std.testing.allocator;
+    var read_fd: posix.fd_t = undefined;
+    var win = try nonblockingPipeWindow(alloc, &read_fd);
+    defer posix.close(read_fd);
+    defer posix.close(win.pty_fd);
+    defer win.term.deinit(alloc);
+    defer win.pending_in.deinit(alloc);
+    var fill: [4096]u8 = undefined;
+    @memset(&fill, 'x');
+    for (0..32) |_| _ = try win.queueInput(&fill); // jam the pipe
+    win.pending_in.clearRetainingCapacity();
+    win.pending_head = 0;
+    // Three bytes of room: less than a key report (ESC [ 1 ; 5 A, ctrl-up).
+    try win.pending_in.appendNTimes(alloc, 'a', Window.max_pending_input - 3);
+
+    const key = "\x1b[1;5A";
+    try std.testing.expectEqual(key.len, try win.queueInput(key));
+    try std.testing.expectEqual(Window.max_pending_input - 3, win.pending_in.items.len - win.pending_head);
+    try std.testing.expect(std.mem.indexOfScalar(u8, win.pending_in.items, 0x1b) == null);
+
+    // A chunk with typed bytes ahead of the report is refused whole too.
+    try std.testing.expectEqual("ab\x1b[1;5A".len, try win.queueInput("ab\x1b[1;5A"));
+    try std.testing.expectEqual(Window.max_pending_input - 3, win.pending_in.items.len - win.pending_head);
+
+    // A chunk that fits still goes in whole.
+    try std.testing.expectEqual(@as(usize, 0), try win.queueInput("abc"));
+    try std.testing.expectEqual(Window.max_pending_input, win.pending_in.items.len - win.pending_head);
 }
 
 test "at the cap queued wheel reports are dropped to make room for typed bytes" {
